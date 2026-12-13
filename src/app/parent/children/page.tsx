@@ -1,8 +1,7 @@
 'use client'
 
 import { useState, useEffect, useCallback, Suspense } from 'react'
-import { createClient } from '@/lib/supabase/client'
-import { fetchClient } from '@/lib/supabase/fetch-client'
+import { authClient } from '@/lib/auth/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -67,22 +66,16 @@ export default function ChildrenManagement() {
   const { toast } = useToast()
 
   const fetchAssignmentStatus = async (childId: string) => {
-    const supabase = createClient()
-    const { data, error } = await supabase
-      .from('student_assignments')
-      .select(
-        `
-        assignment_id,
-        completed,
-        completed_at,
-        assignments!inner(id, title, due_date)
-      `,
-      )
-      .eq('student_id', childId)
+    try {
+      const response = await fetch(`/api/children/${childId}/assignments`)
+      const data = await response.json()
 
-    if (!error && data) {
-      // Assignment status data loaded successfully
-      // This data could be used for displaying assignment completion status
+      if (response.ok && data.assignments) {
+        // Assignment status data loaded successfully
+        // This data could be used for displaying assignment completion status
+      }
+    } catch {
+      // Handle error silently
     }
   }
 
@@ -116,9 +109,9 @@ export default function ChildrenManagement() {
         const response = await fetch('/api/signup-codes')
         const result = await response.json()
 
-        if (result.success && result.codes) {
+        if (result.success && result.data) {
           // Sort by creation date, newest first
-          const sortedCodes = result.codes.sort(
+          const sortedCodes = result.data.sort(
             (a: SignupCodeData, b: SignupCodeData) =>
               new Date(b.created_at).getTime() -
               new Date(a.created_at).getTime(),
@@ -135,14 +128,7 @@ export default function ChildrenManagement() {
   useEffect(() => {
     const initUser = async () => {
       try {
-        // Test with custom fetch client to bypass SDK issues
-        const { error } = await fetchClient.query('profiles', 'count', 1)
-
-        if (error) {
-          throw error
-        }
-
-        // Get user from server-side API (which works since middleware allows access)
+        // Get user from server-side API (it reads the session cookie)
         const userResponse = await fetch('/api/user')
         const { user: serverUser } = await userResponse.json()
 
@@ -151,14 +137,8 @@ export default function ChildrenManagement() {
           return
         }
 
-        // Fallback: try to get profile data from database
-        await fetchClient.query('profiles', 'id,email,name,role', 1)
-
-        // Test auth
-        const supabase = createClient()
-        const {
-          data: { session },
-        } = await supabase.auth.getSession()
+        // Fallback: ask the auth client for the session
+        const { data: session } = await authClient.getSession()
 
         if (session?.user) {
           const userObject = {
@@ -166,21 +146,6 @@ export default function ChildrenManagement() {
             email: session.user.email || 'user@example.com',
           }
           setUser(userObject)
-        } else {
-          // Try to get user from profiles
-          const { data: profiles } = await supabase
-            .from('profiles')
-            .select('id, email, name, role')
-            .limit(1)
-
-          if (profiles && profiles.length > 0) {
-            const profile = profiles[0]
-            const userFromProfile = {
-              id: profile.id,
-              email: profile.email || 'authenticated@example.com',
-            }
-            setUser(userFromProfile)
-          }
         }
       } catch {
         // Error handling, but no loading state to set

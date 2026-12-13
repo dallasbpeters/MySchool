@@ -1,42 +1,37 @@
-import { createClient } from '@/lib/supabase/server'
-import { SupabaseClient } from '@supabase/supabase-js'
 import { NextResponse } from 'next/server'
+import { getAuthUserWithProfile } from '@/lib/auth/server'
 
 export async function GET() {
   try {
-    let supabase: SupabaseClient
-    try {
-      supabase = await createClient()
-    } catch {
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
+    const { user, profile } = await getAuthUserWithProfile()
 
-    // Get the current user from the session
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
-
-    if (userError || !user) {
-      return NextResponse.json({ user: null })
+    if (!user) {
+      return NextResponse.json({ user: null, profile: null })
     }
 
     return NextResponse.json({
       user: {
         id: user.id,
         email: user.email,
-        email_confirmed_at: user.email_confirmed_at,
-        last_sign_in_at: user.last_sign_in_at,
-        created_at: user.created_at,
-        user_metadata: user.user_metadata,
+        email_confirmed_at: user.emailVerified ? user.createdAt : null,
+        last_sign_in_at: null,
+        created_at: user.createdAt,
+        // Kept so older front-end code that reads user_metadata still works.
+        user_metadata: {
+          name: profile?.name ?? user.name,
+          full_name: profile?.name ?? user.name,
+          role: profile?.role ?? null,
+          // The Google photo, when there is one.
+          avatar_url: user.image,
+          picture: user.image,
+          avatar: user.image,
+        },
       },
+      profile,
     })
   } catch (error: unknown) {
     console.error('API error:', error)
 
-    return NextResponse.json({ user: null })
+    return NextResponse.json({ user: null, profile: null })
   }
 }

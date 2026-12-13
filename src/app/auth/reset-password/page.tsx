@@ -1,7 +1,6 @@
 'use client'
 
 import { useState, useEffect } from 'react'
-import { createClient } from '@/lib/supabase/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -20,104 +19,23 @@ export default function ResetPasswordPage() {
   const [isLoading, setIsLoading] = useState(false)
   const [isValidSession, setIsValidSession] = useState(false)
   const [isCheckingSession, setIsCheckingSession] = useState(true)
+  const [resetToken, setResetToken] = useState<string | null>(null)
   const { toast } = useToast()
 
   useEffect(() => {
-    let mounted = true
+    // The reset email links to Better Auth, which sends the user here with
+    // ?token=... when the link is good, or ?error=INVALID_TOKEN when it is not.
+    const urlParams = new URLSearchParams(window.location.search)
+    const token = urlParams.get('token')
+    const error = urlParams.get('error')
 
-    const setupPasswordReset = async () => {
-      try {
-        const supabase = createClient()
-
-        // Check if we already have a valid session
-        const {
-          data: { session },
-        } = await supabase.auth.getSession()
-
-        if (session?.user) {
-          // Already have a session - ready for password reset
-
-          if (mounted) {
-            setIsValidSession(true)
-            setIsCheckingSession(false)
-            // Clear URL parameters for cleaner experience
-            window.history.replaceState({}, '', '/auth/reset-password')
-          }
-          return
-        }
-
-        // Check for reset code in URL
-        const urlParams = new URLSearchParams(window.location.search)
-        const code = urlParams.get('code')
-        const error = urlParams.get('error')
-        const errorCode = urlParams.get('error_code')
-
-        // Handle error states first
-        if (error || errorCode) {
-          if (mounted) {
-            setIsValidSession(false)
-            setIsCheckingSession(false)
-          }
-          return
-        }
-
-        // Exchange code for session if we have one
-        if (code) {
-          const { error: exchangeError } =
-            await supabase.auth.exchangeCodeForSession(code)
-
-          if (exchangeError) {
-            if (mounted) {
-              setIsValidSession(false)
-              setIsCheckingSession(false)
-            }
-          } else {
-            // Wait for auth state change event or check session again
-            const {
-              data: { session: newSession },
-            } = await supabase.auth.getSession()
-            if (newSession?.user && mounted) {
-              setIsValidSession(true)
-              setIsCheckingSession(false)
-              // Clear URL for cleaner experience
-              window.history.replaceState({}, '', '/auth/reset-password')
-            }
-          }
-        } else {
-          // No code and no session - invalid access
-
-          if (mounted) {
-            setIsValidSession(false)
-            setIsCheckingSession(false)
-          }
-        }
-      } catch {
-        if (mounted) {
-          setIsValidSession(false)
-          setIsCheckingSession(false)
-        }
-      }
+    if (token && !error) {
+      setResetToken(token)
+      setIsValidSession(true)
+    } else {
+      setIsValidSession(false)
     }
-
-    // Listen for auth events
-    const supabase = createClient()
-    const { data: authListener } = supabase.auth.onAuthStateChange(
-      (event, session) => {
-        if (event === 'PASSWORD_RECOVERY' || event === 'SIGNED_IN') {
-          if (session?.user && mounted) {
-            setIsValidSession(true)
-            setIsCheckingSession(false)
-          }
-        }
-      },
-    )
-
-    setupPasswordReset()
-
-    return () => {
-      mounted = false
-      authListener.subscription.unsubscribe()
-    }
+    setIsCheckingSession(false)
   }, [])
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -154,7 +72,7 @@ export default function ResetPasswordPage() {
     }, 10000) // 10 second timeout
 
     try {
-      // Use our API route which handles the Supabase call server-side
+      // Use our API route which sets the new password server-side
       const response = await fetch('/api/reset-password', {
         method: 'POST',
         headers: {
@@ -162,6 +80,7 @@ export default function ResetPasswordPage() {
         },
         body: JSON.stringify({
           password: password,
+          token: resetToken,
         }),
       })
 
@@ -182,17 +101,9 @@ export default function ResetPasswordPage() {
       setPassword('')
       setConfirmPassword('')
 
-      // Redirect immediately without waiting for signOut
-
       setTimeout(() => {
         window.location.href = '/login'
       }, 1500)
-
-      // Sign out in background (don't await it)
-      const supabase = createClient()
-      supabase.auth.signOut().catch(() => {
-        // Ignore signout errors since we're already redirecting
-      })
     } catch (error: unknown) {
       console.error('Reset password error:', error)
       clearTimeout(timeoutId)
@@ -225,7 +136,7 @@ export default function ResetPasswordPage() {
 
   if (!isValidSession) {
     const urlParams = new URLSearchParams(window.location.search)
-    const errorCode = urlParams.get('error_code')
+    const errorCode = urlParams.get('error')
     const errorDescription = urlParams.get('error_description')
 
     return (
@@ -233,7 +144,7 @@ export default function ResetPasswordPage() {
         <Card className="mx-auto w-500 max-w-lg">
           <CardHeader>
             <CardTitle className="text-2xl">
-              {errorCode === 'otp_expired'
+              {errorCode === 'INVALID_TOKEN'
                 ? 'Reset Link Expired'
                 : 'Invalid Reset Link'}
             </CardTitle>

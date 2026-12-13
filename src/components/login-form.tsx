@@ -1,8 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { createClient } from '@/lib/supabase/client'
-import { fetchClient } from '@/lib/supabase/fetch-client'
+import { authClient } from '@/lib/auth/client'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -56,19 +55,6 @@ export function LoginForm({
 
         // Redirect immediately - the server-side login worked
         window.location.href = '/'
-
-        // Set session in background (don't await it)
-        if (data.session) {
-          const supabase = createClient()
-          supabase.auth
-            .setSession({
-              access_token: data.session.access_token,
-              refresh_token: data.session.refresh_token,
-            })
-            .catch(() => {
-              // Ignore errors - we're already redirecting
-            })
-        }
       } else {
         // Handle signup
         // If role is student, validate signup code
@@ -77,21 +63,16 @@ export function LoginForm({
             throw new Error('Signup code is required for students')
           }
 
-          // Use working fetch client to validate signup code
-          const { data: codes, error: codeError } = await fetchClient.query(
-            'signup_codes',
-            'parent_id,child_name,used,code',
-            1,
-            {
-              code: `eq.${signupCode.trim().toUpperCase()}`,
-            },
+          const codeResponse = await fetch(
+            `/api/signup-codes/validate?code=${encodeURIComponent(
+              signupCode.trim().toUpperCase(),
+            )}`,
           )
+          const codeData = await codeResponse.json()
 
-          if (codeError || !codes || codes.length === 0) {
+          if (!codeResponse.ok || (!codeData.valid && !codeData.used)) {
             throw new Error('Invalid signup code')
           }
-
-          const codeData = codes[0]
 
           if (codeData.used) {
             throw new Error('This signup code has already been used')
@@ -123,19 +104,13 @@ export function LoginForm({
 
         // Profile creation is now handled by the server-side signup API
 
+        // The account works after the user clicks the link in the email.
         toast({
-          title: 'Success',
-          description:
-            role === 'parent'
-              ? 'Account created successfully! Check your email to verify your account.'
-              : 'Student account created successfully!',
+          title: 'Check your email',
+          description: `We sent a link to ${email}. Click it to confirm your email and open MySchool.`,
         })
-
-        if (role === 'student') {
-          // Give the session time to establish before redirecting
-          await new Promise((resolve) => setTimeout(resolve, 500))
-          window.location.href = '/'
-        }
+        setCurrentMode('login')
+        setPassword('')
       }
     } catch (error: unknown) {
       console.error('Form error:', error)
@@ -162,12 +137,12 @@ export function LoginForm({
     setIsLoading(true)
 
     try {
-      const supabase = createClient()
-      const { error } = await supabase.auth.resetPasswordForEmail(email, {
-        redirectTo: `${window.location.origin}/auth/reset-password`,
+      const { error } = await authClient.requestPasswordReset({
+        email,
+        redirectTo: '/auth/reset-password',
       })
 
-      if (error) throw error
+      if (error) throw new Error(error.message || 'Could not send reset email')
 
       toast({
         title: 'Reset Email Sent',
@@ -188,25 +163,16 @@ export function LoginForm({
   }
 
   const handleGoogleLogin = async () => {
-    const supabase = createClient()
-
-    // Use correct redirect URL for development vs production
-    const redirectTo =
-      window.location.hostname === 'localhost'
-        ? `${window.location.origin}/auth/callback`
-        : `https://www.myschooltoday.com/auth/callback`
-
-    const { error } = await supabase.auth.signInWithOAuth({
+    // Better Auth sends the user to Google, then back to /auth/callback.
+    const { error } = await authClient.signIn.social({
       provider: 'google',
-      options: {
-        redirectTo,
-      },
+      callbackURL: '/auth/callback',
     })
 
     if (error) {
       toast({
         title: 'Error',
-        description: (error as Error).message || 'An unexpected error occurred',
+        description: error.message || 'An unexpected error occurred',
         variant: 'destructive',
       })
     }

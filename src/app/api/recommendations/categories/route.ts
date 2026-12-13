@@ -1,50 +1,34 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
+import { and, eq, isNotNull, ne } from 'drizzle-orm'
+import { getAuthUserWithProfile } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import { recommendations } from '@/lib/db/schema'
 
 export async function GET() {
   try {
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
+    // Get the current user and profile to determine role
+    const { user, profile } = await getAuthUserWithProfile()
 
-    // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
-
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json({ categories: [], error: 'No user found' })
     }
 
-    // Get user profile to determine role
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('role')
-      .eq('id', user.id)
-      .single()
-
-    let query = supabase
-      .from('recommendations')
-      .select('category')
-      .not('category', 'is', null)
-      .neq('category', '')
-
-    if (profile?.role !== 'admin') {
-      // Parents only see their own categories
-      query = query.eq('created_by', user.id)
-    }
-
-    const { data, error } = await query
-
-    if (error) {
+    let data
+    try {
+      data = await db
+        .select({ category: recommendations.category })
+        .from(recommendations)
+        .where(
+          and(
+            isNotNull(recommendations.category),
+            ne(recommendations.category, ''),
+            // Parents only see their own categories
+            profile?.role !== 'admin'
+              ? eq(recommendations.created_by, user.id)
+              : undefined,
+          ),
+        )
+    } catch (error) {
       console.error('Error fetching recommendation categories:', error)
       return NextResponse.json({
         categories: [],
@@ -56,8 +40,8 @@ export async function GET() {
     const uniqueCategories = [
       ...new Set(
         data
-          .map((item: { category: string }) => item.category)
-          .filter((category: string) => category && category.trim()),
+          .map((item) => item.category)
+          .filter((category): category is string => !!category?.trim()),
       ),
     ]
 

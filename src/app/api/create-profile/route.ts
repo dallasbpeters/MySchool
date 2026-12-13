@@ -1,25 +1,18 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
+import { db } from '@/lib/db'
+import { profiles } from '@/lib/db/schema'
+import { getAuthUser, getProfile } from '@/lib/auth/server'
+import { publicError } from '@/lib/api-error'
 
 export async function POST() {
-  const supabase = await createClient()
+  const user = await getAuthUser()
 
-  // Get the authenticated user
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser()
-
-  if (authError || !user) {
+  if (!user) {
     return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
   }
 
   // Check if profile already exists
-  const { data: existingProfile } = await supabase
-    .from('profiles')
-    .select('id')
-    .eq('id', user.id)
-    .single()
+  const existingProfile = await getProfile(user.id)
 
   if (existingProfile) {
     return NextResponse.json({
@@ -29,20 +22,22 @@ export async function POST() {
   }
 
   // Create the profile
-  const { data, error } = await supabase
-    .from('profiles')
-    .insert({
-      id: user.id,
-      email: user.email || 'authenticated@example.com',
-      role: 'parent',
-      name: user.user_metadata?.full_name || 'Authenticated User',
-    })
-    .select()
-    .single()
+  try {
+    const [profile] = await db
+      .insert(profiles)
+      .values({
+        id: user.id,
+        email: user.email,
+        role: 'parent',
+        name: user.name || 'Authenticated User',
+      })
+      .returning()
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 })
+    return NextResponse.json({ success: true, profile })
+  } catch (error) {
+    return NextResponse.json(
+      { error: publicError('Failed to create profile', error) },
+      { status: 500 },
+    )
   }
-
-  return NextResponse.json({ success: true, profile: data })
 }

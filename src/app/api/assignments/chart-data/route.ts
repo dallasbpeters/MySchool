@@ -1,62 +1,42 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
+import { and, eq, gte, inArray, lte } from 'drizzle-orm'
 import { eachDayOfInterval, format, subDays } from 'date-fns'
+import { getAuthUser, getProfile } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import { profiles, student_assignments } from '@/lib/db/schema'
 
 interface Child {
   id: string
   name: string
 }
 
-interface CompletedAssignment {
-  completed_at: string
-  student_id: string
-  profiles: {
-    name: string
-  }
-}
-
 export async function GET() {
   try {
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json({ chartData: [], error: 'No user found' })
     }
 
     // Get user profile to check if they're a parent
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('role')
-      .eq('id', user.id)
-      .single()
+    const profile = await getProfile(user.id)
 
     if (!profile || (profile.role !== 'parent' && profile.role !== 'admin')) {
       return NextResponse.json({ chartData: [], error: 'Access denied' })
     }
 
     // Get all children for this parent
-    const { data: children } = await supabase
-      .from('profiles')
-      .select('id, name')
-      .eq('parent_id', user.id)
-      .eq('role', 'student')
+    const childRows = await db
+      .select({ id: profiles.id, name: profiles.name })
+      .from(profiles)
+      .where(and(eq(profiles.parent_id, user.id), eq(profiles.role, 'student')))
+    const children: Child[] = childRows.map((c) => ({
+      id: c.id,
+      name: c.name as string,
+    }))
 
-    if (!children || children.length === 0) {
+    if (children.length === 0) {
       return NextResponse.json({
         chartData: [],
         children: [],
@@ -71,22 +51,23 @@ export async function GET() {
     startDate.setHours(0, 0, 0, 0) // Start from beginning of day
 
     // Get all completed assignments for these children in the date range
-    const { data: completedAssignments } = await supabase
-      .from('student_assignments')
-      .select(
-        `
-        completed_at,
-        student_id,
-        profiles!inner(name)
-      `,
+    const completedAssignments = await db
+      .select({
+        completed_at: student_assignments.completed_at,
+        student_id: student_assignments.student_id,
+      })
+      .from(student_assignments)
+      .where(
+        and(
+          inArray(
+            student_assignments.student_id,
+            children.map((c: Child) => c.id),
+          ),
+          eq(student_assignments.completed, true),
+          gte(student_assignments.completed_at, startDate),
+          lte(student_assignments.completed_at, endDate),
+        ),
       )
-      .in(
-        'student_id',
-        children.map((c: Child) => c.id),
-      )
-      .eq('completed', true)
-      .gte('completed_at', startDate.toISOString())
-      .lte('completed_at', endDate.toISOString())
 
     // Generate chart data for each day
     const chartData = eachDayOfInterval({ start: startDate, end: endDate }).map(
@@ -98,8 +79,8 @@ export async function GET() {
         // Count completed assignments for each child on this day
         children.forEach((child: Child) => {
           const completedCount =
-            completedAssignments?.filter((assignment: CompletedAssignment) => {
-              const completedDate = new Date(assignment.completed_at)
+            completedAssignments.filter((assignment) => {
+              const completedDate = assignment.completed_at as Date
               const dayStart = new Date(date)
               dayStart.setHours(0, 0, 0, 0)
               const dayEnd = new Date(date)
@@ -110,7 +91,7 @@ export async function GET() {
                 completedDate >= dayStart &&
                 completedDate <= dayEnd
               )
-            })?.length || 0
+            }).length
 
           // Use child name as key for chart data
           dayData[child.name] = completedCount

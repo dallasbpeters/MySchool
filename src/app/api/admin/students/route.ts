@@ -1,6 +1,9 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { asc, eq } from 'drizzle-orm'
 import { validateAuth } from '@/lib/auth/session-middleware'
+import { db } from '@/lib/db'
+import { profiles } from '@/lib/db/schema'
+import { publicError } from '@/lib/api-error'
 
 export async function GET(request: NextRequest) {
   try {
@@ -22,58 +25,50 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Get ALL students across all families with parent information
     // First get all students
-    const { data: studentsData, error: studentsError } = await supabase
-      .from('profiles')
-      .select('id, name, email, created_at, parent_id')
-      .eq('role', 'student')
-      .order('name', { ascending: true })
-
-    if (studentsError) {
-      return NextResponse.json({ students: [], error: studentsError.message })
+    let studentsData
+    try {
+      studentsData = await db
+        .select({
+          id: profiles.id,
+          name: profiles.name,
+          email: profiles.email,
+          created_at: profiles.created_at,
+          parent_id: profiles.parent_id,
+        })
+        .from(profiles)
+        .where(eq(profiles.role, 'student'))
+        .orderBy(asc(profiles.name))
+    } catch (studentsError) {
+      return NextResponse.json({
+        students: [],
+        error: publicError('Request failed', studentsError),
+      })
     }
 
-    // Then get all parent names separately to avoid RLS issues
-    const { data: parentsData } = await supabase
-      .from('profiles')
-      .select('id, name')
-      .eq('role', 'parent')
+    // Then get all parent names separately
+    const parentsData = await db
+      .select({ id: profiles.id, name: profiles.name })
+      .from(profiles)
+      .where(eq(profiles.role, 'parent'))
 
     // Create parent name lookup map
-    const parentNameMap = new Map()
-    parentsData?.forEach((parent: { id: string; name: string }) => {
+    const parentNameMap = new Map<string, string | null>()
+    parentsData.forEach((parent) => {
       parentNameMap.set(parent.id, parent.name)
     })
 
     // Format students with parent information
-    const studentsWithParents =
-      studentsData?.map(
-        (student: {
-          id: string
-          name: string
-          parent_id: string
-          email: string
-          created_at: string
-        }) => ({
-          id: student.id,
-          name: student.name,
-          email: student.email,
-          created_at: student.created_at,
-          parent_name: parentNameMap.get(student.parent_id) || 'Unknown Parent',
-        }),
-      ) || []
+    const studentsWithParents = studentsData.map((student) => ({
+      id: student.id,
+      name: student.name,
+      email: student.email,
+      created_at: student.created_at,
+      parent_name:
+        (student.parent_id && parentNameMap.get(student.parent_id)) ||
+        'Unknown Parent',
+    }))
 
     return NextResponse.json({
       students: studentsWithParents,

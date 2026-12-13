@@ -1,33 +1,19 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
+import { and, eq, gte, lt } from 'drizzle-orm'
+import { getAuthUser, getProfile } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import { assignments, profiles, student_assignments } from '@/lib/db/schema'
 
 export async function GET() {
   try {
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch {
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
+    const user = await getAuthUser()
 
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
-
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json({ notifications: [], count: 0 })
     }
 
     // Get user profile to determine role
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('parent_id, role')
-      .eq('id', user.id)
-      .single()
+    const profile = await getProfile(user.id)
 
     if (!profile) {
       return NextResponse.json({ notifications: [], count: 0 })
@@ -44,40 +30,64 @@ export async function GET() {
     }> = []
     const now = new Date()
 
+    // due_date is a date column ('YYYY-MM-DD'), so compare with date strings
+    const toDateString = (value: Date) => value.toISOString().slice(0, 10)
+
     if (profile.role === 'student') {
       // For students: check overdue assignments
       const parentId = profile.parent_id
-      if (parentId) {
-        const { data: assignments } = await supabase
-          .from('assignments')
-          .select(
-            `
-            id, title, due_date,
-            student_assignments!inner(completed, student_id)
-          `,
-          )
-          .eq('parent_id', parentId)
-          .eq('student_assignments.student_id', user.id)
-          .lt('due_date', now.toISOString())
 
-        if (assignments) {
-          assignments.forEach((assignment) => {
-            // Since we're using inner join, we know this student is assigned
-            // Check if they've completed it
-            const completion = assignment.student_assignments?.[0] // Should only be one since we filtered by student_id
-
-            if (!completion?.completed) {
-              notifications.push({
-                id: `overdue-${assignment.id}`,
-                type: 'overdue',
-                title: 'Overdue Assignment',
-                message: `${assignment.title} is overdue`,
-                href: '/student',
-                created_at: assignment.due_date,
-              })
-            }
+      // Assignments of this student's parent that are assigned to the student.
+      // One entry per assignment, with the student's first completion row.
+      const getStudentAssignments = async (
+        ownerId: string,
+        dueDateFilter: ReturnType<typeof and>,
+      ) => {
+        const rows = await db
+          .select({
+            id: assignments.id,
+            title: assignments.title,
+            due_date: assignments.due_date,
+            completed: student_assignments.completed,
           })
-        }
+          .from(assignments)
+          .innerJoin(
+            student_assignments,
+            eq(student_assignments.assignment_id, assignments.id),
+          )
+          .where(
+            and(
+              eq(assignments.parent_id, ownerId),
+              eq(student_assignments.student_id, user.id),
+              dueDateFilter,
+            ),
+          )
+
+        const byAssignment = new Map<string, (typeof rows)[number]>()
+        rows.forEach((row) => {
+          if (!byAssignment.has(row.id)) byAssignment.set(row.id, row)
+        })
+        return [...byAssignment.values()]
+      }
+
+      if (parentId) {
+        const overdueAssignments = await getStudentAssignments(
+          parentId,
+          lt(assignments.due_date, toDateString(now)),
+        )
+
+        overdueAssignments.forEach((assignment) => {
+          if (!assignment.completed) {
+            notifications.push({
+              id: `overdue-${assignment.id}`,
+              type: 'overdue',
+              title: 'Overdue Assignment',
+              message: `${assignment.title} is overdue`,
+              href: '/student',
+              created_at: assignment.due_date,
+            })
+          }
+        })
       }
 
       // Check assignments due today
@@ -87,77 +97,106 @@ export async function GET() {
       tomorrow.setDate(today.getDate() + 1)
 
       if (parentId) {
-        const { data: todayAssignments } = await supabase
-          .from('assignments')
-          .select(
-            `
-            id, title, due_date,
-            student_assignments!inner(completed, student_id)
-          `,
-          )
-          .eq('parent_id', parentId)
-          .eq('student_assignments.student_id', user.id)
-          .gte('due_date', today.toISOString())
-          .lt('due_date', tomorrow.toISOString())
+        const todayAssignments = await getStudentAssignments(
+          parentId,
+          and(
+            gte(assignments.due_date, toDateString(today)),
+            lt(assignments.due_date, toDateString(tomorrow)),
+          ),
+        )
 
-        if (todayAssignments) {
-          todayAssignments.forEach((assignment) => {
-            // Since we're using inner join, we know this student is assigned
-            const completion = assignment.student_assignments?.[0] // Should only be one since we filtered by student_id
+        todayAssignments.forEach((assignment) => {
+          if (!assignment.completed) {
+            notifications.push({
+              id: `due-today-${assignment.id}`,
+              type: 'due-today',
+              title: 'Assignment Due Today',
+              message: `${assignment.title} is due today`,
+              href: '/student',
+              created_at: assignment.due_date,
+            })
+          }
+        })
+      }
+    } else if (profile.role === 'parent') {
+      // For parents: check children's overdue assignments
+      const children = await db
+        .select({ id: profiles.id, name: profiles.name })
+        .from(profiles)
+        .where(
+          and(eq(profiles.parent_id, user.id), eq(profiles.role, 'student')),
+        )
+
+      if (children.length > 0) {
+        // The parent's overdue assignments with every student completion row
+        const rows = await db
+          .select({
+            id: assignments.id,
+            title: assignments.title,
+            due_date: assignments.due_date,
+            student_id: student_assignments.student_id,
+            completed: student_assignments.completed,
+          })
+          .from(assignments)
+          .leftJoin(
+            student_assignments,
+            eq(student_assignments.assignment_id, assignments.id),
+          )
+          .where(
+            and(
+              eq(assignments.parent_id, user.id),
+              lt(assignments.due_date, toDateString(now)),
+            ),
+          )
+
+        const overdueAssignments = new Map<
+          string,
+          {
+            id: string
+            title: string
+            due_date: string
+            student_assignments: Array<{
+              student_id: string
+              completed: boolean | null
+            }>
+          }
+        >()
+        rows.forEach((row) => {
+          let assignment = overdueAssignments.get(row.id)
+          if (!assignment) {
+            assignment = {
+              id: row.id,
+              title: row.title,
+              due_date: row.due_date,
+              student_assignments: [],
+            }
+            overdueAssignments.set(row.id, assignment)
+          }
+          if (row.student_id) {
+            assignment.student_assignments.push({
+              student_id: row.student_id,
+              completed: row.completed,
+            })
+          }
+        })
+
+        for (const child of children) {
+          overdueAssignments.forEach((assignment) => {
+            const completion = assignment.student_assignments.find(
+              (sa) => sa.student_id === child.id,
+            )
 
             if (!completion?.completed) {
               notifications.push({
-                id: `due-today-${assignment.id}`,
-                type: 'due-today',
-                title: 'Assignment Due Today',
-                message: `${assignment.title} is due today`,
-                href: '/student',
+                id: `child-overdue-${child.id}-${assignment.id}`,
+                type: 'child-overdue',
+                title: 'Child has Overdue Assignment',
+                message: `${child.name} has an overdue assignment: ${assignment.title}`,
+                href: '/parent/children',
                 created_at: assignment.due_date,
               })
             }
           })
-        }
-      }
-    } else if (profile.role === 'parent') {
-      // For parents: check children's overdue assignments
-      const { data: children } = await supabase
-        .from('profiles')
-        .select('id, name')
-        .eq('parent_id', user.id)
-        .eq('role', 'student')
-
-      if (children && children.length > 0) {
-        for (const child of children) {
-          const { data: assignments } = await supabase
-            .from('assignments')
-            .select(
-              `
-              id, title, due_date,
-              student_assignments!left(completed, student_id)
-            `,
-            )
-            .eq('parent_id', user.id)
-            .lt('due_date', now.toISOString())
-
-          if (assignments) {
-            assignments.forEach((assignment) => {
-              const completion = assignment.student_assignments?.find(
-                (sa: { student_id: string; completed: boolean }) =>
-                  sa.student_id === child.id,
-              )
-
-              if (!completion?.completed) {
-                notifications.push({
-                  id: `child-overdue-${child.id}-${assignment.id}`,
-                  type: 'child-overdue',
-                  title: 'Child has Overdue Assignment',
-                  message: `${child.name} has an overdue assignment: ${assignment.title}`,
-                  href: '/parent/children',
-                  created_at: assignment.due_date,
-                })
-              }
-            })
-          }
         }
       }
     }

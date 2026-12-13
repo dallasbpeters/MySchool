@@ -1,6 +1,9 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { and, asc, eq, inArray } from 'drizzle-orm'
 import { validateAuth } from '@/lib/auth/session-middleware'
+import { db } from '@/lib/db'
+import { profiles } from '@/lib/db/schema'
+import { publicError } from '@/lib/api-error'
 
 export async function GET(request: NextRequest) {
   try {
@@ -22,41 +25,42 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Get all parents (including admins who have children)
-    const { data: parents, error: parentsError } = await supabase
-      .from('profiles')
-      .select('id, name, email, role')
-      .in('role', ['parent', 'admin'])
-      .order('name', { ascending: true })
-
-    if (parentsError) {
-      return NextResponse.json({ families: [], error: parentsError.message })
+    let parents
+    try {
+      parents = await db
+        .select({
+          id: profiles.id,
+          name: profiles.name,
+          email: profiles.email,
+          role: profiles.role,
+        })
+        .from(profiles)
+        .where(inArray(profiles.role, ['parent', 'admin']))
+        .orderBy(asc(profiles.name))
+    } catch (parentsError) {
+      return NextResponse.json({
+        families: [],
+        error: publicError('Request failed', parentsError),
+      })
     }
 
     // Get all children for each parent
     const families = []
 
-    for (const parent of parents || []) {
-      const { data: children } = await supabase
-        .from('profiles')
-        .select('id, name, email')
-        .eq('parent_id', parent.id)
-        .eq('role', 'student')
-        .order('name', { ascending: true })
+    for (const parent of parents) {
+      const children = await db
+        .select({
+          id: profiles.id,
+          name: profiles.name,
+          email: profiles.email,
+        })
+        .from(profiles)
+        .where(and(eq(profiles.parent_id, parent.id), eq(profiles.role, 'student')))
+        .orderBy(asc(profiles.name))
 
       // Only include families that have children
-      if (children && children.length > 0) {
+      if (children.length > 0) {
         families.push({
           parent_id: parent.id,
           parent_name: parent.name,

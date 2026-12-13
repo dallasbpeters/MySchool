@@ -2,11 +2,13 @@
 
 ## Project Guidelines
 - dont run npm run dev. I most likely have a server already running.
-- use the mcp tool to interact with Supabase
+- The database is Neon Postgres. Use the Neon MCP tool to look at it.
+- Query with Drizzle (`src/lib/db`). Schema changes: edit `src/lib/db/schema.ts`, then `pnpm db:generate` and `pnpm db:migrate`.
+- Login is Better Auth (`src/lib/auth`). There is no row-level security: every API route must check access in code (`validateAuth`, `canAccessStudent`).
 
 ## Tech Stack (Updated for Feature 003)
 - **Frontend**: Next.js 15.5.2, React 19.1.1, TypeScript 5.9
-- **Backend**: Next.js API routes, Supabase (PostgreSQL)
+- **Backend**: Next.js API routes, Neon (PostgreSQL), Drizzle ORM, Better Auth
 - **Caching**: React Query v5 (NEW), Browser Cache, Local Storage
 - **UI**: Tailwind CSS, Radix UI, Framer Motion
 - **Performance**: Custom metrics collection, loading state system

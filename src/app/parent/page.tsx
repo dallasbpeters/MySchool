@@ -407,7 +407,7 @@ export default function ParentDashboard() {
           links: assignment.links,
           due_date: assignment.due_date,
           category: assignment.category,
-          selectedChildren: assignment.assigned_children || [],
+          // No selectedChildren: a drag keeps the students as they are.
           is_recurring: assignment.is_recurring,
           recurrence_pattern: assignment.is_recurring
             ? assignment.recurrence_pattern

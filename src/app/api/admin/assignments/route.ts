@@ -1,14 +1,23 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { and, asc, eq, inArray } from 'drizzle-orm'
+import { db } from '@/lib/db'
+import { assignments, profiles, student_assignments } from '@/lib/db/schema'
 import { validateAuth } from '@/lib/auth/session-middleware'
+import { syncStudentAssignments } from '@/lib/db/assignments'
+import { publicError } from '@/lib/api-error'
+
+const toDateOnly = (value: unknown): string | null =>
+  value ? new Date(value as string).toISOString().split('T')[0] : null
 
 export async function GET(request: NextRequest) {
   try {
-    // Use session-based authentication
     const { user, error: authError } = await validateAuth(request)
 
     if (authError || !user) {
-      return NextResponse.json({ assignments: [], error: 'Authentication failed' })
+      return NextResponse.json({
+        assignments: [],
+        error: 'Authentication failed',
+      })
     }
 
     // Verify admin role
@@ -22,99 +31,81 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
-    // Get ALL assignments across all families - admin bypass
-
-    // Use the RPC function which bypasses RLS
-    const { data: assignmentsData, error: assignmentsError } =
-      await supabase.rpc('get_all_assignments_with_parents')
-
-    if (assignmentsError) {
-      return NextResponse.json({
-        assignments: [],
-        error: assignmentsError.message,
+    // Get ALL assignments across all families, with the parent name
+    const assignmentsData = await db
+      .select({
+        id: assignments.id,
+        parent_id: assignments.parent_id,
+        title: assignments.title,
+        content: assignments.content,
+        links: assignments.links,
+        due_date: assignments.due_date,
+        category: assignments.category,
+        is_recurring: assignments.is_recurring,
+        recurrence_pattern: assignments.recurrence_pattern,
+        recurrence_end_date: assignments.recurrence_end_date,
+        next_due_date: assignments.next_due_date,
+        created_at: assignments.created_at,
+        updated_at: assignments.updated_at,
+        parent_name: profiles.name,
       })
-    }
+      .from(assignments)
+      .leftJoin(profiles, eq(assignments.parent_id, profiles.id))
+      .orderBy(asc(assignments.due_date))
 
     // Get all student assignments to find assigned children
-    const assignmentIds = assignmentsData?.map((a) => a.id) || []
+    const assignmentIds = assignmentsData.map((a) => a.id)
 
-    const { data: allStudentAssignments, error: studentAssignmentsError } =
-      await supabase
-        .from('student_assignments')
-        .select(
-          `
-        assignment_id,
-        student_id,
-        profiles(name, role, parent_id)
-      `,
-        )
-        .in('assignment_id', assignmentIds)
-        .not('profiles', 'is', null)
-        .eq('profiles.role', 'student')
+    const allStudentAssignments =
+      assignmentIds.length > 0
+        ? await db
+            .select({
+              assignment_id: student_assignments.assignment_id,
+              student_id: student_assignments.student_id,
+              name: profiles.name,
+              parent_id: profiles.parent_id,
+            })
+            .from(student_assignments)
+            .innerJoin(profiles, eq(student_assignments.student_id, profiles.id))
+            .where(
+              and(
+                inArray(student_assignments.assignment_id, assignmentIds),
+                eq(profiles.role, 'student'),
+              ),
+            )
+        : []
 
-    if (studentAssignmentsError) {
-      console.error(
-        'Error fetching student assignments:',
-        studentAssignmentsError,
-      )
-    }
+    // Create maps for assigned children (names and full details).
+    // A recurring assignment has many rows per student. List each student once.
+    const assignedChildrenMap = new Map<string, (string | null)[]>()
+    const assignedChildrenDetailsMap = new Map<
+      string,
+      { id: string; name: string | null; parent_id: string | null }[]
+    >()
 
-    // Create maps for assigned children (names and full details)
-    const assignedChildrenMap = new Map()
-    const assignedChildrenDetailsMap = new Map()
+    allStudentAssignments.forEach((sa) => {
+      const details = assignedChildrenDetailsMap.get(sa.assignment_id) ?? []
+      if (details.some((d) => d.id === sa.student_id)) return
 
-    allStudentAssignments?.forEach(
-      (sa: {
-        assignment_id: string
-        student_id: string
-        profiles: { name: string; role: string; parent_id: string }
-      }) => {
-        if (sa.profiles.role === 'student') {
-          // Map for names (backward compatibility)
-          if (!assignedChildrenMap.has(sa.assignment_id)) {
-            assignedChildrenMap.set(sa.assignment_id, [])
-          }
-          assignedChildrenMap.get(sa.assignment_id).push(sa.profiles.name)
+      details.push({
+        id: sa.student_id,
+        name: sa.name,
+        parent_id: sa.parent_id,
+      })
+      assignedChildrenDetailsMap.set(sa.assignment_id, details)
 
-          // Map for full details (includes IDs for editing)
-          if (!assignedChildrenDetailsMap.has(sa.assignment_id)) {
-            assignedChildrenDetailsMap.set(sa.assignment_id, [])
-          }
-          assignedChildrenDetailsMap.get(sa.assignment_id).push({
-            id: sa.student_id,
-            name: sa.profiles.name,
-            parent_id: sa.profiles.parent_id,
-          })
-        }
-      },
-    )
+      const names = assignedChildrenMap.get(sa.assignment_id) ?? []
+      names.push(sa.name)
+      assignedChildrenMap.set(sa.assignment_id, names)
+    })
 
-    const assignmentsWithDetails =
-      assignmentsData?.map(
-        (a: {
-          id: string
-          links?: string[]
-          parent_name?: string
-          [key: string]: unknown
-        }) => ({
-          ...a,
-          links: Array.isArray(a.links) ? a.links : [],
-          assigned_children: assignedChildrenMap.get(a.id) || [],
-          assigned_children_details: assignedChildrenDetailsMap.get(a.id) || [], // Include full details for editing
-          parent_name: a.parent_name || 'Unknown Parent', // Comes directly from RPC function
-        }),
-      ) || []
+    const assignmentsWithDetails = assignmentsData.map((a) => ({
+      ...a,
+      links: Array.isArray(a.links) ? a.links : [],
+      assigned_children: assignedChildrenMap.get(a.id) || [],
+      assigned_children_details: assignedChildrenDetailsMap.get(a.id) || [],
+      parent_name: a.parent_name || 'Unknown Parent',
+    }))
 
     return NextResponse.json({
       assignments: assignmentsWithDetails,
@@ -144,8 +135,6 @@ export async function POST(request: NextRequest) {
       recurrence_end_date,
     } = requestBody
 
-    console.log('API received assignment data:', { selectedParent, title, selectedChildren })
-
     if (!title?.trim()) {
       return NextResponse.json(
         { error: 'Assignment title is required' },
@@ -153,25 +142,13 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    if (!selectedChildren || selectedChildren.length === 0) {
+    if (!Array.isArray(selectedChildren) || selectedChildren.length === 0) {
       return NextResponse.json(
         { error: 'Please select at least one student for this assignment' },
         { status: 400 },
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
-    // Use session-based authentication
     const { user, error: authError } = await validateAuth(request)
 
     if (authError || !user) {
@@ -188,68 +165,55 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Create the assignment - ensure dates are properly formatted
-    const parsedDueDate = due_date
-      ? new Date(due_date).toISOString().split('T')[0]
-      : null
+    const parsedDueDate = toDateOnly(due_date)
     const parsedRecurrenceEndDate =
       is_recurring && recurrence_end_date
-        ? new Date(recurrence_end_date).toISOString().split('T')[0]
+        ? toDateOnly(recurrence_end_date)
         : null
 
-    const parentIdToUse = selectedParent || user.id
-    console.log('Setting parent_id to:', parentIdToUse, 'selectedParent was:', selectedParent, 'user.id is:', user.id)
-
-    const { data: assignmentData, error: assignmentError } = await supabase
-      .from('assignments')
-      .insert({
-        parent_id: parentIdToUse, // Use selected parent or admin as fallback
-        title: title.trim(),
-        content: content,
-        links: links || [],
-        due_date: parsedDueDate,
-        category: category || '',
-        is_recurring: is_recurring || false,
-        recurrence_pattern: is_recurring ? recurrence_pattern : null,
-        recurrence_end_date: parsedRecurrenceEndDate,
-        next_due_date: is_recurring ? parsedDueDate : null,
-      })
-      .select()
-
-    if (assignmentError) {
+    let createdAssignment
+    try {
+      const [row] = await db
+        .insert(assignments)
+        .values({
+          parent_id: selectedParent || user.id, // Selected parent, or admin as fallback
+          title: title.trim(),
+          content: content,
+          links: links || [],
+          due_date: parsedDueDate as string,
+          category: category || '',
+          is_recurring: is_recurring || false,
+          recurrence_pattern: is_recurring ? recurrence_pattern : null,
+          recurrence_end_date: parsedRecurrenceEndDate,
+          next_due_date: is_recurring ? parsedDueDate : null,
+        })
+        .returning()
+      createdAssignment = row
+    } catch (assignmentError) {
       return NextResponse.json(
-        { error: `Failed to create assignment: ${assignmentError.message}` },
+        {
+          error: publicError('Failed to create assignment', assignmentError),
+        },
         { status: 500 },
       )
     }
 
-    if (!assignmentData || assignmentData.length === 0) {
+    if (!createdAssignment) {
       return NextResponse.json(
         { error: 'Assignment creation failed' },
         { status: 500 },
       )
     }
 
-    const createdAssignment = assignmentData[0] // Get first (and should be only) result
-
     // Create student assignments for selected children
-    if (selectedChildren.length > 0) {
-      // For admins creating across families, we must bypass RLS when inserting
-      // student_assignments; use a SECURITY DEFINER RPC to perform the insert.
-      const { error: rpcError } = await supabase.rpc(
-        'admin_upsert_student_assignments',
-        {
-          p_assignment_id: createdAssignment.id,
-          p_student_ids: selectedChildren,
-        },
+    try {
+      await syncStudentAssignments(createdAssignment.id, selectedChildren)
+    } catch (assignError) {
+      console.error('Failed to assign students:', assignError)
+      return NextResponse.json(
+        { error: 'Assignment created but failed to assign to some students' },
+        { status: 207 },
       )
-
-      if (rpcError) {
-        return NextResponse.json(
-          { error: 'Assignment created but failed to assign to some students' },
-          { status: 207 },
-        )
-      }
     }
 
     return NextResponse.json({
@@ -292,8 +256,6 @@ export async function PUT(request: NextRequest) {
       recurrence_end_date,
     } = requestBody
 
-    console.log('PUT API received assignment data:', { selectedParent, title, selectedChildren })
-
     if (!title?.trim()) {
       return NextResponse.json(
         { error: 'Assignment title is required' },
@@ -301,18 +263,6 @@ export async function PUT(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
-    // Use session-based authentication
     const { user, error: authError } = await validateAuth(request)
 
     if (authError || !user) {
@@ -329,89 +279,55 @@ export async function PUT(request: NextRequest) {
       )
     }
 
-    // Update the assignment using admin RPC function to bypass RLS
-    // Ensure due_date is properly formatted for the database
-    const parsedDueDate = due_date
-      ? new Date(due_date).toISOString().split('T')[0]
-      : null
+    const parsedDueDate = toDateOnly(due_date)
     const parsedRecurrenceEndDate =
       is_recurring && recurrence_end_date
-        ? new Date(recurrence_end_date).toISOString().split('T')[0]
+        ? toDateOnly(recurrence_end_date)
         : null
 
-    const parentIdToUse = selectedParent || user.id
-    console.log('PUT: Setting parent_id to:', parentIdToUse, 'selectedParent was:', selectedParent)
-
-    const rpcParams = {
-      assignment_id: assignmentId,
-      assignment_parent_id: parentIdToUse,
-      assignment_title: title.trim(),
-      assignment_content: content,
-      assignment_links: links || [],
-      assignment_due_date: parsedDueDate,
-      assignment_category: category || '',
-      assignment_is_recurring: is_recurring || false,
-      assignment_recurrence_pattern: is_recurring ? recurrence_pattern : null,
-      assignment_recurrence_end_date: parsedRecurrenceEndDate,
-      assignment_next_due_date: is_recurring ? parsedDueDate : null,
-    }
-
-    // DEBUG: Log parameters being sent to RPC - this won't be stripped
-    const debugInfo = `[ADMIN API DEBUG] Updating assignment ${assignmentId} with params: ${JSON.stringify(rpcParams, null, 2)}`
-    process.stdout.write(debugInfo + '\n')
-
-    // DEBUG: Log the request body that was received
-    const requestBodyDebug = `[ADMIN API DEBUG] Original request body: ${JSON.stringify({ title, content, links, due_date, category }, null, 2)}`
-    process.stdout.write(requestBodyDebug + '\n')
-
-    const { data: assignmentData, error: assignmentError } = await supabase.rpc(
-      'admin_update_assignment',
-      rpcParams,
-    )
-
-    // DEBUG: Log RPC result
-    const debugResult = `[ADMIN API DEBUG] RPC result - Data: ${JSON.stringify(assignmentData, null, 2)}, Error: ${JSON.stringify(assignmentError, null, 2)}`
-    process.stdout.write(debugResult + '\n')
-
-    // DEBUG: Verify database state after RPC call
-    if (!assignmentError && assignmentData) {
-      const { data: dbVerify, error: dbVerifyError } = await supabase
-        .from('assignments')
-        .select('id, title, due_date, links, updated_at')
-        .eq('id', assignmentId)
-        .single()
-
-      const dbDebug = `[ADMIN API DEBUG] Post-RPC DB state - Data: ${JSON.stringify(dbVerify, null, 2)}, Error: ${JSON.stringify(dbVerifyError, null, 2)}`
-      process.stdout.write(dbDebug + '\n')
-    }
-
-    if (assignmentError) {
+    let updatedAssignment
+    try {
+      const [row] = await db
+        .update(assignments)
+        .set({
+          // Change the owner only when the admin picked a parent.
+          ...(selectedParent ? { parent_id: selectedParent } : {}),
+          title: title.trim(),
+          content: content,
+          links: links || [],
+          ...(parsedDueDate ? { due_date: parsedDueDate } : {}),
+          category: category || '',
+          is_recurring: is_recurring || false,
+          recurrence_pattern: is_recurring ? recurrence_pattern : null,
+          recurrence_end_date: parsedRecurrenceEndDate,
+          next_due_date: is_recurring ? parsedDueDate : null,
+          updated_at: new Date(),
+        })
+        .where(eq(assignments.id, assignmentId))
+        .returning()
+      updatedAssignment = row
+    } catch (assignmentError) {
       return NextResponse.json(
-        { error: `Failed to update assignment: ${assignmentError.message}` },
+        {
+          error: publicError('Failed to update assignment', assignmentError),
+        },
         { status: 500 },
       )
     }
 
-    if (!assignmentData || assignmentData.length === 0) {
+    if (!updatedAssignment) {
       return NextResponse.json(
         { error: 'Assignment not found or no permission to update' },
         { status: 404 },
       )
     }
 
-    const updatedAssignment = assignmentData[0] // Get first (and should be only) result
-
-    // Update student assignments (bypass RLS via RPC)
+    // Update student assignments
     if (selectedChildren && Array.isArray(selectedChildren)) {
-      const { error: upsertError } = await supabase.rpc(
-        'admin_upsert_student_assignments',
-        {
-          p_assignment_id: assignmentId,
-          p_student_ids: selectedChildren,
-        },
-      )
-
-      if (upsertError) {
+      try {
+        await syncStudentAssignments(assignmentId, selectedChildren)
+      } catch (upsertError) {
+        console.error('Failed to update student assignments:', upsertError)
         return NextResponse.json(
           {
             error:
@@ -448,18 +364,6 @@ export async function DELETE(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
-    // Use session-based authentication
     const { user, error: authError } = await validateAuth(request)
 
     if (authError || !user) {
@@ -476,20 +380,14 @@ export async function DELETE(request: NextRequest) {
       )
     }
 
-    // Delete the assignment using admin RPC function to bypass RLS
-    const { data: deleteResult, error: deleteError } = await supabase.rpc(
-      'admin_delete_assignment',
-      {
-        assignment_id: assignmentId,
-      },
-    )
-
-    if (deleteResult) {
-    }
-
-    if (deleteError) {
+    // Rows in student_assignments and assignment_notes go too (ON DELETE CASCADE).
+    try {
+      await db.delete(assignments).where(eq(assignments.id, assignmentId))
+    } catch (deleteError) {
       return NextResponse.json(
-        { error: `Failed to delete assignment: ${deleteError.message}` },
+        {
+          error: publicError('Failed to delete assignment', deleteError),
+        },
         { status: 500 },
       )
     }

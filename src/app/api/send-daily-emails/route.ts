@@ -1,21 +1,19 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@/lib/supabase/server'
+import { and, eq } from 'drizzle-orm'
 import { Resend } from 'resend'
 import { format } from 'date-fns'
-
-interface Student {
-  id: string
-  email: string
-  name: string
-  parent_id: string
-}
+import { db } from '@/lib/db'
+import { assignments as assignmentsTable, notifications, profiles } from '@/lib/db/schema'
+import { EMAIL_FROM } from '@/lib/email'
 
 export async function GET(request: Request) {
   // This endpoint should be called by a cron job at 8:00 AM daily
   // You can use services like Vercel Cron Jobs, Railway, or Supabase Edge Functions
 
+  const cronSecret = process.env.CRON_SECRET
   const authHeader = request.headers.get('authorization')
-  if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  // Without a secret set, 'Bearer undefined' would pass. Block that.
+  if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return new Response('Unauthorized', { status: 401 })
   }
 
@@ -30,35 +28,40 @@ export async function GET(request: Request) {
   const resend = new Resend(process.env.RESEND_API_KEY)
 
   try {
-    const supabase = await createClient()
-
     // Get all students with their parent's assignments for today
     const today = format(new Date(), 'yyyy-MM-dd')
 
-    const { data: students }: { data: Student[] | null } = await supabase
-      .from('profiles')
-      .select('id, email, name, parent_id')
-      .eq('role', 'student')
+    const students = await db
+      .select({
+        id: profiles.id,
+        email: profiles.email,
+        name: profiles.name,
+        parent_id: profiles.parent_id,
+      })
+      .from(profiles)
+      .where(eq(profiles.role, 'student'))
 
     if (!students || students.length === 0) {
       return NextResponse.json({ message: 'No students found' })
     }
 
     const emailPromises = students.map(
-      async (student: {
-        id: string
-        name: string
-        parent_id: string
-        email?: string
-      }) => {
+      async (student) => {
         if (!student.parent_id) return null
 
         // Get today's assignments for this student
-        const { data: assignments } = await supabase
-          .from('assignments')
-          .select('*')
-          .eq('parent_id', student.parent_id)
-          .eq('due_date', today)
+        const assignments = (await db
+          .select()
+          .from(assignmentsTable)
+          .where(
+            and(
+              eq(assignmentsTable.parent_id, student.parent_id),
+              eq(assignmentsTable.due_date, today),
+            ),
+          )) as Array<{
+          title: string
+          links?: Array<{ url: string; title: string }> | null
+        }>
 
         if (!assignments || assignments.length === 0) return null
 
@@ -88,10 +91,7 @@ export async function GET(request: Request) {
               <div class="content">
                 ${assignments
                   .map(
-                    (assignment: {
-                      title: string
-                      links?: Array<{ url: string; title: string }>
-                    }) => `
+                    (assignment) => `
                   <div class="assignment">
                     <h3>${assignment.title}</h3>
                     ${
@@ -130,7 +130,7 @@ export async function GET(request: Request) {
 
         // Send email
         return resend.emails.send({
-          from: 'MySchool <noreply@myschool.app>',
+          from: EMAIL_FROM,
           to: student.email,
           subject: `Today\'s Assignments - ${format(new Date(), 'MMMM dd, yyyy')}`,
           html: emailHtml,
@@ -143,8 +143,8 @@ export async function GET(request: Request) {
 
     // Create notifications for successfully sent emails
     if (successfulEmails.length > 0) {
-      const notificationPromises = students.map(async (student: Student) => {
-        return supabase.from('notifications').insert({
+      const notificationPromises = students.map(async (student) => {
+        return db.insert(notifications).values({
           user_id: student.id,
           title: 'Daily Assignment Email Sent',
           message: `Your daily assignment email for ${format(new Date(), 'MMMM dd, yyyy')} has been sent to ${student.email}`,

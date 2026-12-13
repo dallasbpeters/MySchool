@@ -1,6 +1,14 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { asc, desc, eq, inArray } from 'drizzle-orm'
 import { validateAuth } from '@/lib/auth/session-middleware'
+import { getProfile } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import {
+  assignments,
+  notes,
+  recommendations,
+  student_assignments,
+} from '@/lib/db/schema'
 
 export async function GET(request: NextRequest) {
   try {
@@ -30,27 +38,12 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Verify user has access to this child
     let hasAccess = false
     if (user.role === 'admin') {
       hasAccess = true
     } else if (user.role === 'parent') {
-      const { data: child } = await supabase
-        .from('profiles')
-        .select('parent_id')
-        .eq('id', childId)
-        .single()
+      const child = await getProfile(childId)
 
       hasAccess = child?.parent_id === user.id
     } else if (user.role === 'student') {
@@ -74,35 +67,37 @@ export async function GET(request: NextRequest) {
           // Get assignments for child via student_assignments table
           (async () => {
             try {
-              const {
-                data: studentAssignmentData,
-                error: studentAssignmentError,
-              } = await supabase.rpc('admin_get_student_assignments', {
-                p_student_id: childId,
-              })
+              // Replaces the admin_get_student_assignments RPC.
+              // Access to childId was checked above.
+              const studentAssignmentData = await db
+                .select({
+                  assignment_id: student_assignments.assignment_id,
+                  student_id: student_assignments.student_id,
+                  completed: student_assignments.completed,
+                  completed_at: student_assignments.completed_at,
+                  instance_date: student_assignments.instance_date,
+                })
+                .from(student_assignments)
+                .where(eq(student_assignments.student_id, childId))
 
-              if (studentAssignmentError || !studentAssignmentData?.length) {
-                return { data: [], error: studentAssignmentError }
+              if (!studentAssignmentData.length) {
+                return { data: [], error: null }
               }
 
               const studentAssignmentIds = studentAssignmentData.map(
-                (sa: { assignment_id: string }) => sa.assignment_id,
+                (sa) => sa.assignment_id,
               )
 
-              const assignmentsResult = await supabase
-                .from('assignments')
-                .select('*')
-                .in('id', studentAssignmentIds)
-                .order('due_date', { ascending: true })
-
-              if (assignmentsResult.error) {
-                return { data: [], error: assignmentsResult.error }
-              }
+              const assignmentRows = await db
+                .select()
+                .from(assignments)
+                .where(inArray(assignments.id, studentAssignmentIds))
+                .orderBy(asc(assignments.due_date))
 
               // Merge completion status from student_assignments
-              const assignmentsWithCompletion = assignmentsResult.data.map(assignment => {
+              const assignmentsWithCompletion = assignmentRows.map(assignment => {
                 const completion = studentAssignmentData.find(
-                  (sa: { assignment_id: string }) => sa.assignment_id === assignment.id
+                  sa => sa.assignment_id === assignment.id
                 )
                 return {
                   ...assignment,
@@ -118,17 +113,31 @@ export async function GET(request: NextRequest) {
             }
           })(),
 
-          supabase
-            .from('notes')
-            .select('*')
-            .eq('student_id', childId)
-            .order('created_at', { ascending: false }),
+          (async () => {
+            try {
+              const data = await db
+                .select()
+                .from(notes)
+                .where(eq(notes.student_id, childId))
+                .orderBy(desc(notes.created_at))
+              return { data, error: null }
+            } catch (error) {
+              return { data: [], error }
+            }
+          })(),
 
           // Show all recommendations globally (no filtering by creator)
-          supabase
-            .from('recommendations')
-            .select('*')
-            .order('created_at', { ascending: false }),
+          (async () => {
+            try {
+              const data = await db
+                .select()
+                .from(recommendations)
+                .orderBy(desc(recommendations.created_at))
+              return { data, error: null }
+            } catch (error) {
+              return { data: [], error }
+            }
+          })(),
         ])
 
       if (

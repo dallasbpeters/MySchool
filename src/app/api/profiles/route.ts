@@ -1,23 +1,22 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { eq } from 'drizzle-orm'
+import { getAuthUser, getProfile } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import { profiles } from '@/lib/db/schema'
+import { publicError } from '@/lib/api-error'
 
 export async function PUT(request: NextRequest) {
   try {
     const { name, studentId } = await request.json()
 
-    if (!name?.trim()) {
+    if (typeof name !== 'string' || !name.trim()) {
       return NextResponse.json({ error: 'Name is required' }, { status: 400 })
     }
 
-    const supabase = await createClient()
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json(
         { error: 'You must be logged in to update profiles' },
         { status: 401 },
@@ -25,11 +24,7 @@ export async function PUT(request: NextRequest) {
     }
 
     // Get user profile to check permissions
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('role, parent_id')
-      .eq('id', user.id)
-      .single()
+    const profile = await getProfile(user.id)
 
     if (!profile) {
       return NextResponse.json({ error: 'Profile not found' }, { status: 404 })
@@ -39,14 +34,17 @@ export async function PUT(request: NextRequest) {
     let targetId = user.id
 
     if (studentId && (profile.role === 'admin' || profile.role === 'parent')) {
+      if (typeof studentId !== 'string') {
+        return NextResponse.json(
+          { error: 'Profile not found or no permission to update' },
+          { status: 404 },
+        )
+      }
+
       // Admin can update any student, parent can update their children
       if (profile.role === 'parent') {
         // Verify the student is their child
-        const { data: student } = await supabase
-          .from('profiles')
-          .select('parent_id')
-          .eq('id', studentId)
-          .single()
+        const student = await getProfile(studentId)
 
         if (!student || student.parent_id !== user.id) {
           return NextResponse.json(
@@ -59,15 +57,18 @@ export async function PUT(request: NextRequest) {
     }
 
     // Update the profile
-    const { data: updatedProfile, error: updateError } = await supabase
-      .from('profiles')
-      .update({ name: name.trim() })
-      .eq('id', targetId)
-      .select('id, name')
-
-    if (updateError) {
+    let updatedProfile
+    try {
+      updatedProfile = await db
+        .update(profiles)
+        .set({ name: name.trim() })
+        .where(eq(profiles.id, targetId))
+        .returning({ id: profiles.id, name: profiles.name })
+    } catch (updateError) {
       return NextResponse.json(
-        { error: `Failed to update profile: ${updateError.message}` },
+        {
+          error: publicError('Failed to update profile', updateError),
+        },
         { status: 500 },
       )
     }

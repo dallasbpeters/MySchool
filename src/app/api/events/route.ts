@@ -1,45 +1,41 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { and, asc, eq, inArray, or } from 'drizzle-orm'
+import { canAccessStudent, getAuthUser, getProfile } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import {
+  assignments,
+  events,
+  profiles,
+  student_assignments,
+} from '@/lib/db/schema'
 import { generateStudentInitials } from '@/utils/student-initials'
 import { assignmentToCalendarItem, calculateAssignmentStatus } from '@/utils/assignment-display'
 import { CalendarItem, StudentInfo, RolePermissions } from '@/types/calendar-integration'
 import { Assignment } from '@/types'
+import { publicError } from '@/lib/api-error'
 
-interface DatabaseAssignment {
-  id: string
-  title: string
-  content?: string
-  due_date: string
-  is_recurring?: boolean
-  recurrence_pattern?: {
-    days: string[]
-    frequency: string
+// Row-level security is gone. Only the creator, the event's user, that
+// user's parent, or an admin may update or delete an event.
+async function canModifyEvent(
+  actor: { id: string; role: string | null },
+  event: { user_id: string | null; created_by: string | null },
+): Promise<boolean> {
+  if (actor.role === 'admin') return true
+  if (event.created_by === actor.id) return true
+  if (event.user_id === actor.id) return true
+  if (actor.role === 'parent' && event.user_id) {
+    const eventUser = await getProfile(event.user_id)
+    return eventUser?.parent_id === actor.id
   }
-  parent_id: string
-  links?: string[]
-  [key: string]: unknown
+  return false
 }
 
 export async function GET() {
   try {
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json({
         events: [],
         users: [],
@@ -48,11 +44,7 @@ export async function GET() {
     }
 
     // Get user profile
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('role, parent_id, name')
-      .eq('id', user.id)
-      .single()
+    const profile = await getProfile(user.id)
 
     if (!profile) {
       return NextResponse.json({
@@ -62,64 +54,111 @@ export async function GET() {
       })
     }
 
-    // Get events and assignments based on user role
-    const eventsQuery = supabase
-      .from('events')
-      .select(
-        `
-        id,
-        title,
-        description,
-        start_date,
-        end_date,
-        color,
-        user_id,
-        created_by,
-        created_at,
-        profiles!events_user_id_fkey(id, name)
-      `,
-      )
-      .order('start_date', { ascending: true })
+    // Children of a parent. Used for event and assignment visibility.
+    let childIds: string[] = []
+    if (profile.role === 'parent') {
+      const childRows = await db
+        .select({ id: profiles.id })
+        .from(profiles)
+        .where(eq(profiles.parent_id, user.id))
+      childIds = childRows.map((child) => child.id)
+    }
 
-    const { data: eventsData, error: eventsError } = await eventsQuery
+    // Events the user may see (this replaces the old row-level security):
+    // admin: all. Everyone else: their own events and events they created.
+    // Parent: also their children's events. Student: also their parent's events.
+    let eventsVisibility
+    if (profile.role !== 'admin') {
+      const visibleUserIds = [user.id, ...childIds]
+      if (profile.role === 'student' && profile.parent_id) {
+        visibleUserIds.push(profile.parent_id)
+      }
+      eventsVisibility = or(
+        inArray(events.user_id, visibleUserIds),
+        eq(events.created_by, user.id),
+      )
+    }
+
+    let eventsData = []
+    let eventsError: Error | null = null
+    try {
+      eventsData = await db
+        .select({
+          id: events.id,
+          title: events.title,
+          description: events.description,
+          start_date: events.start_date,
+          end_date: events.end_date,
+          color: events.color,
+          user_id: events.user_id,
+          created_by: events.created_by,
+          created_at: events.created_at,
+          profiles: { id: profiles.id, name: profiles.name },
+        })
+        .from(events)
+        .leftJoin(profiles, eq(events.user_id, profiles.id))
+        .where(eventsVisibility)
+        .orderBy(asc(events.start_date))
+    } catch (error) {
+      eventsError = error instanceof Error ? error : new Error(String(error))
+    }
 
     // Get assignments to display as calendar events
     let assignmentsData = []
 
     if (profile.role === 'admin') {
       // Admin: get all assignments with student details
-      const { data: allAssignments } = await supabase.rpc(
-        'get_all_assignments_with_parents',
-      )
+      // (replaces the get_all_assignments_with_parents RPC)
+      const allAssignments = await db
+        .select({
+          id: assignments.id,
+          parent_id: assignments.parent_id,
+          title: assignments.title,
+          content: assignments.content,
+          links: assignments.links,
+          due_date: assignments.due_date,
+          category: assignments.category,
+          is_recurring: assignments.is_recurring,
+          recurrence_pattern: assignments.recurrence_pattern,
+          recurrence_end_date: assignments.recurrence_end_date,
+          next_due_date: assignments.next_due_date,
+          created_at: assignments.created_at,
+          updated_at: assignments.updated_at,
+          parent_name: profiles.name,
+        })
+        .from(assignments)
+        .leftJoin(profiles, eq(assignments.parent_id, profiles.id))
+        .orderBy(asc(assignments.due_date))
 
       // Get student assignments with names for all assignments
-      if (allAssignments && allAssignments.length > 0) {
+      if (allAssignments.length > 0) {
         const assignmentIds = allAssignments.map((a) => a.id)
-        const { data: studentAssignments } = await supabase
-          .from('student_assignments')
-          .select(
-            `
-            assignment_id,
-            student_id,
-            profiles!inner(name, role)
-          `,
+        const studentAssignments = await db
+          .select({
+            assignment_id: student_assignments.assignment_id,
+            student_id: student_assignments.student_id,
+            name: profiles.name,
+          })
+          .from(student_assignments)
+          .innerJoin(profiles, eq(student_assignments.student_id, profiles.id))
+          .where(
+            and(
+              inArray(student_assignments.assignment_id, assignmentIds),
+              eq(profiles.role, 'student'),
+            ),
           )
-          .in('assignment_id', assignmentIds)
-          .eq('profiles.role', 'student')
 
         // Map student names to assignments
         const studentMap = new Map()
-        studentAssignments?.forEach(
-          (sa: { assignment_id: string; profiles: { name: string } }) => {
-            if (!studentMap.has(sa.assignment_id)) {
-              studentMap.set(sa.assignment_id, [])
-            }
-            studentMap.get(sa.assignment_id).push(sa.profiles.name)
-          },
-        )
+        studentAssignments.forEach((sa) => {
+          if (!studentMap.has(sa.assignment_id)) {
+            studentMap.set(sa.assignment_id, [])
+          }
+          studentMap.get(sa.assignment_id).push(sa.name)
+        })
 
         // Add student names to assignments
-        assignmentsData = allAssignments.map((assignment: Assignment) => ({
+        assignmentsData = allAssignments.map((assignment) => ({
           ...assignment,
           assigned_students: studentMap.get(assignment.id) || [],
         }))
@@ -128,54 +167,45 @@ export async function GET() {
       }
     } else if (profile.role === 'parent') {
       // Parent: get their children's assignments with student details
-      const { data: childrenAssignments } = await supabase
-        .from('assignments')
-        .select(
-          `
-          *,
-          student_assignments!inner(
-            student_id,
-            profiles!student_assignments_student_id_fkey(name, parent_id)
-          )
-        `,
+      const childrenAssignments = await db
+        .select({
+          assignment: assignments,
+          student_name: profiles.name,
+        })
+        .from(assignments)
+        .innerJoin(
+          student_assignments,
+          eq(student_assignments.assignment_id, assignments.id),
         )
-        .eq('student_assignments.profiles.parent_id', user.id)
+        .innerJoin(profiles, eq(student_assignments.student_id, profiles.id))
+        .where(eq(profiles.parent_id, user.id))
 
       // Also get assignments created by the parent (their own assignments)
-      const { data: parentAssignments } = await supabase
-        .from('assignments')
-        .select('*')
-        .eq('parent_id', user.id)
+      const parentAssignments = await db
+        .select()
+        .from(assignments)
+        .where(eq(assignments.parent_id, user.id))
 
       // Group assignments with student relationships
       const assignmentMap = new Map()
-      childrenAssignments?.forEach(
-        (assignment: Assignment & { profiles?: { name: string } }) => {
-          const assignmentId = assignment.id
-          if (!assignmentMap.has(assignmentId)) {
-            assignmentMap.set(assignmentId, {
-              ...assignment,
-              assigned_students: [],
-            })
-          }
-          const studentName = (
-            assignment as unknown as {
-              student_assignments?: { profiles?: { name: string } }
-            }
-          ).student_assignments?.profiles?.name
-          if (
-            studentName &&
-            !assignmentMap
-              .get(assignmentId)
-              .assigned_students.includes(studentName)
-          ) {
-            assignmentMap.get(assignmentId).assigned_students.push(studentName)
-          }
-        },
-      )
+      childrenAssignments.forEach(({ assignment, student_name }) => {
+        const assignmentId = assignment.id
+        if (!assignmentMap.has(assignmentId)) {
+          assignmentMap.set(assignmentId, {
+            ...assignment,
+            assigned_students: [],
+          })
+        }
+        if (
+          student_name &&
+          !assignmentMap.get(assignmentId).assigned_students.includes(student_name)
+        ) {
+          assignmentMap.get(assignmentId).assigned_students.push(student_name)
+        }
+      })
 
       // Add parent's own assignments (assignments they created)
-      parentAssignments?.forEach((assignment: Assignment) => {
+      parentAssignments.forEach((assignment) => {
         if (!assignmentMap.has(assignment.id)) {
           assignmentMap.set(assignment.id, {
             ...assignment,
@@ -188,27 +218,26 @@ export async function GET() {
     } else {
       // Student: get their assigned assignments with their own name
       // First try to get assignments through student_assignments table
-      const { data: studentAssignments } = await supabase
-        .from('assignments')
-        .select(
-          `
-          *,
-          student_assignments!inner(student_id)
-        `,
+      const studentAssignmentRows = await db
+        .select({ assignment: assignments })
+        .from(assignments)
+        .innerJoin(
+          student_assignments,
+          eq(student_assignments.assignment_id, assignments.id),
         )
-        .eq('student_assignments.student_id', user.id)
+        .where(eq(student_assignments.student_id, user.id))
+      const studentAssignments = studentAssignmentRows.map(
+        (row) => row.assignment,
+      )
 
       // Also get assignments where the student is the parent_id (for student-created assignments)
-      const { data: ownAssignments } = await supabase
-        .from('assignments')
-        .select('*')
-        .eq('parent_id', user.id)
+      const ownAssignments = await db
+        .select()
+        .from(assignments)
+        .where(eq(assignments.parent_id, user.id))
 
       // Combine both sets of assignments
-      const allStudentAssignments = [
-        ...(studentAssignments || []),
-        ...(ownAssignments || [])
-      ]
+      const allStudentAssignments = [...studentAssignments, ...ownAssignments]
 
       // Remove duplicates by ID
       const uniqueAssignments = allStudentAssignments.filter(
@@ -216,7 +245,7 @@ export async function GET() {
           index === self.findIndex(a => a.id === assignment.id)
       )
 
-      assignmentsData = uniqueAssignments.map((assignment: DatabaseAssignment) => ({
+      assignmentsData = uniqueAssignments.map((assignment) => ({
         ...assignment,
         assigned_students: [profile.name || 'Me'],
       }))
@@ -226,7 +255,7 @@ export async function GET() {
       return NextResponse.json({
         events: [],
         users: [],
-        error: eventsError.message,
+        error: publicError('Failed to load events', eventsError),
       })
     }
 
@@ -236,12 +265,12 @@ export async function GET() {
         (event: {
           id: string
           title: string
-          description?: string
-          start_date: string
-          end_date: string
-          color: string
-          user_id: string
-          profiles?: { name: string }
+          description?: string | null
+          start_date: Date
+          end_date: Date
+          color: string | null
+          user_id: string | null
+          profiles?: { name: string | null } | null
         }) => ({
           id: event.id, // Keep as string UUID
           type: 'event',
@@ -262,18 +291,34 @@ export async function GET() {
     const assignmentCompletionMap = new Map()
     if (assignmentsData && assignmentsData.length > 0) {
       const assignmentIds = assignmentsData.map((a) => a.id)
-      const { data: completionData } = await supabase
-        .from('student_assignments')
-        .select('assignment_id, completed, student_id')
-        .in('assignment_id', assignmentIds)
-        
+      // A student sees only their own rows, a parent only their
+      // children's rows (row-level security used to do this).
+      const completionScope =
+        profile.role === 'admin'
+          ? undefined
+          : profile.role === 'parent'
+            ? inArray(student_assignments.student_id, [user.id, ...childIds])
+            : eq(student_assignments.student_id, user.id)
+      const completionData = await db
+        .select({
+          assignment_id: student_assignments.assignment_id,
+          completed: student_assignments.completed,
+          student_id: student_assignments.student_id,
+        })
+        .from(student_assignments)
+        .where(
+          and(
+            inArray(student_assignments.assignment_id, assignmentIds),
+            completionScope,
+          ),
+        )
 
       // Create a map of assignment completion status
       completionData?.forEach(
         (completion: {
           assignment_id: string
           student_id: string
-          completed: boolean
+          completed: boolean | null
         }) => {
           const key = completion.assignment_id
           if (!assignmentCompletionMap.has(key)) {
@@ -309,10 +354,10 @@ export async function GET() {
 
     // Fetch student profile data for initial generation
     // Get all student profiles since many assignments don't have student_assignments records
-    const { data: studentProfiles } = await supabase
-      .from('profiles')
-      .select('id, name')
-      .eq('role', 'student')
+    const studentProfiles = await db
+      .select({ id: profiles.id, name: profiles.name })
+      .from(profiles)
+      .where(eq(profiles.role, 'student'))
 
     // Create student info map for initial generation
     const studentInfoMap = new Map<string, StudentInfo>()
@@ -337,10 +382,13 @@ export async function GET() {
 
     // Get parent/creator information for assignments
     const parentIds = [...new Set(assignmentsData.map(a => a.parent_id).filter(Boolean))]
-    const { data: parentProfiles } = await supabase
-      .from('profiles')
-      .select('id, name')
-      .in('id', parentIds)
+    const parentProfiles =
+      parentIds.length > 0
+        ? await db
+            .select({ id: profiles.id, name: profiles.name })
+            .from(profiles)
+            .where(inArray(profiles.id, parentIds))
+        : []
 
     const parentInfoMap = new Map<string, { id: string; name: string }>()
     parentProfiles?.forEach(parent => {
@@ -422,11 +470,11 @@ export async function GET() {
     let usersData = []
     if (profile.role === 'admin') {
       // Admin: get all students AND themselves
-      const { data: allStudents } = await supabase
-        .from('profiles')
-        .select('id, name')
-        .eq('role', 'student')
-        .order('name', { ascending: true })
+      const allStudents = await db
+        .select({ id: profiles.id, name: profiles.name })
+        .from(profiles)
+        .where(eq(profiles.role, 'student'))
+        .orderBy(asc(profiles.name))
 
       // Add admin user to the list
       const studentsWithAdmin = [
@@ -439,12 +487,11 @@ export async function GET() {
       usersData = studentsWithAdmin
     } else if (profile.role === 'parent') {
       // Parent: get their children AND themselves
-      const { data: children } = await supabase
-        .from('profiles')
-        .select('id, name')
-        .eq('parent_id', user.id)
-        .eq('role', 'student')
-        .order('name', { ascending: true })
+      const children = await db
+        .select({ id: profiles.id, name: profiles.name })
+        .from(profiles)
+        .where(and(eq(profiles.parent_id, user.id), eq(profiles.role, 'student')))
+        .orderBy(asc(profiles.name))
 
       // Add parent to the list
       const childrenWithParent = [
@@ -514,48 +561,51 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json(
         { error: 'You must be logged in to create events' },
         { status: 401 },
       )
     }
 
-    // Create the event
-    const { data: eventData, error: eventError } = await supabase
-      .from('events')
-      .insert({
-        title: title.trim(),
-        description: description || '',
-        start_date: startDate,
-        end_date: endDate,
-        color: color || 'blue',
-        user_id: userId || user.id,
-        created_by: user.id,
-      })
-      .select()
-      .single()
+    // An event for someone else: only that user's parent or an admin.
+    if (userId && userId !== user.id) {
+      const profile = await getProfile(user.id)
+      const allowed =
+        !!profile &&
+        (await canAccessStudent({ id: user.id, role: profile.role }, userId))
+      if (!allowed) {
+        return NextResponse.json(
+          { error: 'You do not have permission to create events for this user' },
+          { status: 403 },
+        )
+      }
+    }
 
-    if (eventError) {
+    // Create the event
+    let eventData
+    try {
+      const [created] = await db
+        .insert(events)
+        .values({
+          title: title.trim(),
+          description: description || '',
+          start_date: new Date(startDate),
+          end_date: new Date(endDate),
+          color: color || 'blue',
+          user_id: userId || user.id,
+          created_by: user.id,
+        })
+        .returning()
+      eventData = created
+    } catch (eventError) {
       return NextResponse.json(
-        { error: `Failed to create event: ${eventError.message}` },
+        {
+          error: publicError('Failed to create event', eventError),
+        },
         { status: 500 },
       )
     }
@@ -596,24 +646,10 @@ export async function PUT(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json(
         { error: 'You must be logged in to update events' },
         { status: 401 },
@@ -621,23 +657,56 @@ export async function PUT(request: NextRequest) {
     }
 
     // Update the event
-    const { data: eventData, error: eventError } = await supabase
-      .from('events')
-      .update({
-        title: title.trim(),
-        description: description || '',
-        start_date: startDate,
-        end_date: endDate,
-        color: color || 'blue',
-        user_id: userId,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', eventId)
-      .select()
+    let eventData
+    try {
+      const profile = await getProfile(user.id)
+      const actor = { id: user.id, role: profile?.role ?? null }
 
-    if (eventError) {
+      const [existing] = await db
+        .select({ user_id: events.user_id, created_by: events.created_by })
+        .from(events)
+        .where(eq(events.id, eventId))
+        .limit(1)
+
+      // No row and no permission give the same answer, as before.
+      if (!existing || !profile || !(await canModifyEvent(actor, existing))) {
+        return NextResponse.json(
+          { error: 'Event not found or no permission to update' },
+          { status: 404 },
+        )
+      }
+
+      // Moving the event to another user: only to yourself, your child,
+      // or (admin) anyone.
+      if (
+        userId &&
+        userId !== existing.user_id &&
+        !(await canAccessStudent(actor, userId))
+      ) {
+        return NextResponse.json(
+          { error: 'Event not found or no permission to update' },
+          { status: 404 },
+        )
+      }
+
+      eventData = await db
+        .update(events)
+        .set({
+          title: title.trim(),
+          description: description || '',
+          start_date: startDate ? new Date(startDate) : undefined,
+          end_date: endDate ? new Date(endDate) : undefined,
+          color: color || 'blue',
+          user_id: userId,
+          updated_at: new Date(),
+        })
+        .where(eq(events.id, eventId))
+        .returning()
+    } catch (eventError) {
       return NextResponse.json(
-        { error: `Failed to update event: ${eventError.message}` },
+        {
+          error: publicError('Failed to update event', eventError),
+        },
         { status: 500 },
       )
     }
@@ -675,24 +744,10 @@ export async function DELETE(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json(
         { error: 'You must be logged in to delete events' },
         { status: 401 },
@@ -700,14 +755,33 @@ export async function DELETE(request: NextRequest) {
     }
 
     // Delete the event
-    const { error: deleteError } = await supabase
-      .from('events')
-      .delete()
-      .eq('id', eventId)
+    try {
+      const [existing] = await db
+        .select({ user_id: events.user_id, created_by: events.created_by })
+        .from(events)
+        .where(eq(events.id, eventId))
+        .limit(1)
 
-    if (deleteError) {
+      // A missing event still answers success, as before.
+      if (existing) {
+        const profile = await getProfile(user.id)
+        const allowed =
+          !!profile &&
+          (await canModifyEvent({ id: user.id, role: profile.role }, existing))
+        if (!allowed) {
+          return NextResponse.json(
+            { error: 'You do not have permission to delete this event' },
+            { status: 403 },
+          )
+        }
+
+        await db.delete(events).where(eq(events.id, eventId))
+      }
+    } catch (deleteError) {
       return NextResponse.json(
-        { error: `Failed to delete event: ${deleteError.message}` },
+        {
+          error: publicError('Failed to delete event', deleteError),
+        },
         { status: 500 },
       )
     }

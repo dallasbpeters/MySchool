@@ -1,6 +1,8 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { desc, eq } from 'drizzle-orm'
 import { validateAuth } from '@/lib/auth/session-middleware'
+import { db } from '@/lib/db'
+import { recommendations as recommendationsTable } from '@/lib/db/schema'
 
 export async function GET(request: NextRequest) {
   try {
@@ -11,34 +13,21 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ recommendations: [], error: 'Authentication failed' })
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     let recommendations = []
 
     // Fetch all recommendations globally for all users
-    const { data, error } = await supabase
-      .from('recommendations')
-      .select('*')
-      .order('created_at', { ascending: false })
-
-    if (error) {
+    try {
+      recommendations = await db
+        .select()
+        .from(recommendationsTable)
+        .orderBy(desc(recommendationsTable.created_at))
+    } catch (error) {
       console.error('Error fetching recommendations:', error)
       return NextResponse.json({
         recommendations: [],
         error: 'Failed to fetch recommendations',
       })
     }
-
-    recommendations = data || []
 
     return NextResponse.json(
       {
@@ -50,7 +39,7 @@ export async function GET(request: NextRequest) {
       },
       {
         headers: {
-          'Cache-Control': 'public, s-maxage=300, stale-while-revalidate=600',
+          'Cache-Control': 'private, no-store',
         },
       },
     )
@@ -75,14 +64,11 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
+    // Only parents and admins may create recommendations
+    if (user.role !== 'parent' && user.role !== 'admin') {
       return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
+        { error: 'Only parents and admins can create recommendations' },
+        { status: 403 },
       )
     }
 
@@ -95,20 +81,20 @@ export async function POST(request: NextRequest) {
     }
 
     // Insert recommendation
-    const { data, error } = await supabase
-      .from('recommendations')
-      .insert({
-        title: title.trim(),
-        content,
-        category: category?.trim() || null,
-        links: links || [],
-        created_by: user.id,
-        parent_name: `${user.first_name || ''} ${user.last_name || ''}`.trim() || null,
-      })
-      .select()
-      .single()
-
-    if (error) {
+    let data
+    try {
+      ;[data] = await db
+        .insert(recommendationsTable)
+        .values({
+          title: title.trim(),
+          content,
+          category: category?.trim() || null,
+          links: links || [],
+          created_by: user.id,
+          parent_name: `${user.first_name || ''} ${user.last_name || ''}`.trim() || null,
+        })
+        .returning()
+    } catch (error) {
       console.error('Error creating recommendation:', error)
       return NextResponse.json(
         { error: 'Failed to create recommendation' },
@@ -141,17 +127,6 @@ export async function PUT(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     const url = new URL(request.url)
     const id = url.searchParams.get('id')
 
@@ -170,20 +145,47 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: 'Title is required' }, { status: 400 })
     }
 
-    // Update recommendation
-    const { data, error } = await supabase
-      .from('recommendations')
-      .update({
-        title: title.trim(),
-        content,
-        category: category?.trim() || null,
-        links: links || [],
-      })
-      .eq('id', id)
-      .select()
-      .single()
+    // Update recommendation - only the creator or an admin may change it
+    let data
+    try {
+      const [existing] = await db
+        .select({ created_by: recommendationsTable.created_by })
+        .from(recommendationsTable)
+        .where(eq(recommendationsTable.id, id))
+        .limit(1)
 
-    if (error) {
+      if (!existing) {
+        return NextResponse.json(
+          { error: 'Recommendation not found' },
+          { status: 404 },
+        )
+      }
+
+      if (user.role !== 'admin' && existing.created_by !== user.id) {
+        return NextResponse.json(
+          { error: 'You do not have permission to update this recommendation' },
+          { status: 403 },
+        )
+      }
+
+      ;[data] = await db
+        .update(recommendationsTable)
+        .set({
+          title: title.trim(),
+          content,
+          category: category?.trim() || null,
+          links: links || [],
+        })
+        .where(eq(recommendationsTable.id, id))
+        .returning()
+
+      if (!data) {
+        return NextResponse.json(
+          { error: 'Recommendation not found' },
+          { status: 404 },
+        )
+      }
+    } catch (error) {
       console.error('Error updating recommendation:', error)
       return NextResponse.json(
         { error: 'Failed to update recommendation' },
@@ -216,17 +218,6 @@ export async function DELETE(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     const url = new URL(request.url)
     const id = url.searchParams.get('id')
 
@@ -237,13 +228,29 @@ export async function DELETE(request: NextRequest) {
       )
     }
 
-    // Delete recommendation
-    const { error } = await supabase
-      .from('recommendations')
-      .delete()
-      .eq('id', id)
+    // Delete recommendation - only the creator or an admin may delete it
+    try {
+      const [existing] = await db
+        .select({ created_by: recommendationsTable.created_by })
+        .from(recommendationsTable)
+        .where(eq(recommendationsTable.id, id))
+        .limit(1)
 
-    if (error) {
+      if (
+        existing &&
+        user.role !== 'admin' &&
+        existing.created_by !== user.id
+      ) {
+        return NextResponse.json(
+          { error: 'You do not have permission to delete this recommendation' },
+          { status: 403 },
+        )
+      }
+
+      await db
+        .delete(recommendationsTable)
+        .where(eq(recommendationsTable.id, id))
+    } catch (error) {
       console.error('Error deleting recommendation:', error)
       return NextResponse.json(
         { error: 'Failed to delete recommendation' },

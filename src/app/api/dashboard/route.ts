@@ -1,6 +1,87 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { asc, desc, eq, inArray, isNotNull } from 'drizzle-orm'
 import { validateAuth } from '@/lib/auth/session-middleware'
+import { db } from '@/lib/db'
+import {
+  assignments,
+  notes,
+  profiles,
+  recommendations,
+  student_assignments,
+} from '@/lib/db/schema'
+
+// Replaces the admin_get_student_assignments RPC plus the assignments lookup.
+// Callers must check access to studentId first.
+async function getStudentAssignments(studentId: string) {
+  try {
+    const studentAssignmentData = await db
+      .select({
+        assignment_id: student_assignments.assignment_id,
+        student_id: student_assignments.student_id,
+        completed: student_assignments.completed,
+        completed_at: student_assignments.completed_at,
+        instance_date: student_assignments.instance_date,
+      })
+      .from(student_assignments)
+      .where(eq(student_assignments.student_id, studentId))
+
+    if (!studentAssignmentData.length) {
+      return { data: [], error: null }
+    }
+
+    const studentAssignmentIds = studentAssignmentData.map(
+      (sa) => sa.assignment_id,
+    )
+
+    const result = await db
+      .select()
+      .from(assignments)
+      .where(inArray(assignments.id, studentAssignmentIds))
+      .orderBy(asc(assignments.due_date))
+
+    // Merge completion status from student_assignments
+    const assignmentsWithCompletion = result.map((assignment) => {
+      const completion = studentAssignmentData.find(
+        (sa) => sa.assignment_id === assignment.id,
+      )
+      return {
+        ...assignment,
+        completed: completion?.completed || false,
+        completed_at: completion?.completed_at,
+        instance_date: completion?.instance_date,
+      }
+    })
+
+    return { data: assignmentsWithCompletion, error: null }
+  } catch (error) {
+    return { data: [], error }
+  }
+}
+
+async function getStudentNotes(studentId: string) {
+  try {
+    const data = await db
+      .select()
+      .from(notes)
+      .where(eq(notes.student_id, studentId))
+      .orderBy(desc(notes.created_at))
+    return { data, error: null }
+  } catch (error) {
+    return { data: [], error }
+  }
+}
+
+async function getAllRecommendations() {
+  try {
+    const data = await db
+      .select()
+      .from(recommendations)
+      .orderBy(desc(recommendations.created_at))
+    return { data, error: null }
+  } catch (error) {
+    return { data: [], error }
+  }
+}
 
 export async function GET(request: NextRequest) {
   try {
@@ -18,17 +99,6 @@ export async function GET(request: NextRequest) {
           notes: [],
         },
         { status: 401 },
-      )
-    }
-
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
       )
     }
 
@@ -53,22 +123,26 @@ export async function GET(request: NextRequest) {
     try {
       if (user.role === 'admin') {
         // Admin: Get all students and their data
-        const { data: students, error: studentsError } = await supabase
-          .from('profiles')
-          .select('id, name, email')
-          .eq('role', 'student')
-          .order('name')
+        try {
+          const students = await db
+            .select({
+              id: profiles.id,
+              name: profiles.name,
+              email: profiles.email,
+            })
+            .from(profiles)
+            .where(eq(profiles.role, 'student'))
+            .orderBy(asc(profiles.name))
 
-        if (studentsError) {
-          console.error('Error fetching students:', studentsError)
-        } else {
-          response.children = (students || []).map((student) => ({
+          response.children = students.map((student) => ({
             id: student.id,
             name: student.name,
             email:
               student.email ||
               `${student.name.toLowerCase().replace(/\s+/g, '.')}@student.local`,
           }))
+        } catch (studentsError) {
+          console.error('Error fetching students:', studentsError)
         }
 
         // Get data for first student or selected student
@@ -85,65 +159,11 @@ export async function GET(request: NextRequest) {
           const [assignmentsResult, notesResult, recommendationsResult] =
             await Promise.allSettled([
               // Get assignments for student via student_assignments table
-              (async () => {
-                try {
-                  const {
-                    data: studentAssignmentData,
-                    error: studentAssignmentError,
-                  } = await supabase.rpc('admin_get_student_assignments', {
-                    p_student_id: targetStudentId,
-                  })
+              getStudentAssignments(targetStudentId),
 
-                  if (
-                    studentAssignmentError ||
-                    !studentAssignmentData?.length
-                  ) {
-                    return { data: [], error: studentAssignmentError }
-                  }
+              getStudentNotes(targetStudentId),
 
-                  const studentAssignmentIds = studentAssignmentData.map(
-                    (sa: { assignment_id: string }) => sa.assignment_id,
-                  )
-
-                  const result = await supabase
-                    .from('assignments')
-                    .select('*')
-                    .in('id', studentAssignmentIds)
-                    .order('due_date', { ascending: true })
-
-                  if (result.error) {
-                    return { data: [], error: result.error }
-                  }
-
-                  // Merge completion status from student_assignments
-                  const assignmentsWithCompletion = result.data.map(assignment => {
-                    const completion = studentAssignmentData.find(
-                      (sa: { assignment_id: string }) => sa.assignment_id === assignment.id
-                    )
-                    return {
-                      ...assignment,
-                      completed: completion?.completed || false,
-                      completed_at: completion?.completed_at,
-                      instance_date: completion?.instance_date
-                    }
-                  })
-
-                  return { data: assignmentsWithCompletion, error: null }
-                } catch (error) {
-                  return { data: [], error }
-                }
-              })(),
-
-              supabase
-                .from('notes')
-                .select('*')
-                .eq('student_id', targetStudentId)
-                .order('created_at', { ascending: false }),
-
-              supabase
-                .from('recommendations')
-                .select('*')
-                .order('created_at', { ascending: false }),
+              getAllRecommendations(),
             ])
 
           if (
@@ -166,28 +186,38 @@ export async function GET(request: NextRequest) {
         }
       } else if (user.role === 'parent') {
         // Parent: Get their children and data
-        const { data: children, error: childrenError } = await supabase
-          .from('profiles')
-          .select('id, name, email')
-          .eq('parent_id', user.id)
-          .order('name')
+        try {
+          const children = await db
+            .select({
+              id: profiles.id,
+              name: profiles.name,
+              email: profiles.email,
+            })
+            .from(profiles)
+            .where(eq(profiles.parent_id, user.id))
+            .orderBy(asc(profiles.name))
 
-        if (childrenError) {
-          console.error('Error fetching children:', childrenError)
-        } else {
-          response.children = (children || []).map((child) => ({
+          response.children = children.map((child) => ({
             id: child.id,
             name: child.name,
             email:
               child.email ||
               `${child.name.toLowerCase().replace(/\s+/g, '.')}@student.local`,
           }))
+        } catch (childrenError) {
+          console.error('Error fetching children:', childrenError)
         }
 
-        // Get data for first child or selected child
-        const targetChildId =
-          selectedChildId ||
-          (response.children.length > 0 ? response.children[0].id : null)
+        // Get data for first child or selected child.
+        // A parent may only select one of their own children.
+        const ownsSelectedChild =
+          !!selectedChildId &&
+          response.children.some((child) => child.id === selectedChildId)
+        const targetChildId = ownsSelectedChild
+          ? selectedChildId
+          : response.children.length > 0
+            ? response.children[0].id
+            : null
 
         if (targetChildId) {
           response.selectedChild =
@@ -198,66 +228,12 @@ export async function GET(request: NextRequest) {
           const [assignmentsResult, notesResult, recommendationsResult] =
             await Promise.allSettled([
               // Get assignments for child via student_assignments table
-              (async () => {
-                try {
-                  const {
-                    data: studentAssignmentData,
-                    error: studentAssignmentError,
-                  } = await supabase.rpc('admin_get_student_assignments', {
-                    p_student_id: targetChildId,
-                  })
+              getStudentAssignments(targetChildId),
 
-                  if (
-                    studentAssignmentError ||
-                    !studentAssignmentData?.length
-                  ) {
-                    return { data: [], error: studentAssignmentError }
-                  }
-
-                  const studentAssignmentIds = studentAssignmentData.map(
-                    (sa: { assignment_id: string }) => sa.assignment_id,
-                  )
-
-                  const result = await supabase
-                    .from('assignments')
-                    .select('*')
-                    .in('id', studentAssignmentIds)
-                    .order('due_date', { ascending: true })
-
-                  if (result.error) {
-                    return { data: [], error: result.error }
-                  }
-
-                  // Merge completion status from student_assignments
-                  const assignmentsWithCompletion = result.data.map(assignment => {
-                    const completion = studentAssignmentData.find(
-                      (sa: { assignment_id: string }) => sa.assignment_id === assignment.id
-                    )
-                    return {
-                      ...assignment,
-                      completed: completion?.completed || false,
-                      completed_at: completion?.completed_at,
-                      instance_date: completion?.instance_date
-                    }
-                  })
-
-                  return { data: assignmentsWithCompletion, error: null }
-                } catch (error) {
-                  return { data: [], error }
-                }
-              })(),
-
-              supabase
-                .from('notes')
-                .select('*')
-                .eq('student_id', targetChildId)
-                .order('created_at', { ascending: false }),
+              getStudentNotes(targetChildId),
 
               // For parent dashboard, show all recommendations (global)
-              supabase
-                .from('recommendations')
-                .select('*')
-                .order('created_at', { ascending: false }),
+              getAllRecommendations(),
             ])
 
           if (
@@ -283,62 +259,11 @@ export async function GET(request: NextRequest) {
         const [assignmentsResult, notesResult, recommendationsResult] =
           await Promise.allSettled([
             // Get assignments for student via student_assignments table
-            (async () => {
-              try {
-                const {
-                  data: studentAssignmentData,
-                  error: studentAssignmentError,
-                } = await supabase.rpc('admin_get_student_assignments', {
-                  p_student_id: user.id,
-                })
+            getStudentAssignments(user.id),
 
-                if (studentAssignmentError || !studentAssignmentData?.length) {
-                  return { data: [], error: studentAssignmentError }
-                }
+            getStudentNotes(user.id),
 
-                const studentAssignmentIds = studentAssignmentData.map(
-                  (sa: { assignment_id: string }) => sa.assignment_id,
-                )
-
-                const result = await supabase
-                  .from('assignments')
-                  .select('*')
-                  .in('id', studentAssignmentIds)
-                  .order('due_date', { ascending: true })
-
-                if (result.error) {
-                  return { data: [], error: result.error }
-                }
-
-                // Merge completion status from student_assignments
-                const assignmentsWithCompletion = result.data.map(assignment => {
-                  const completion = studentAssignmentData.find(
-                    (sa: { assignment_id: string }) => sa.assignment_id === assignment.id
-                  )
-                  return {
-                    ...assignment,
-                    completed: completion?.completed || false,
-                    completed_at: completion?.completed_at,
-                    instance_date: completion?.instance_date
-                  }
-                })
-
-                return { data: assignmentsWithCompletion, error: null }
-              } catch (error) {
-                return { data: [], error }
-              }
-            })(),
-
-            supabase
-              .from('notes')
-              .select('*')
-              .eq('student_id', user.id)
-              .order('created_at', { ascending: false }),
-
-            supabase
-              .from('recommendations')
-              .select('*')
-              .order('created_at', { ascending: false }),
+            getAllRecommendations(),
           ])
 
         if (
@@ -360,10 +285,10 @@ export async function GET(request: NextRequest) {
         }
       }
       // Fetch recommendation categories
-      const { data: recCategories } = await supabase
-        .from('recommendations')
-        .select('category')
-        .not('category', 'is', null)
+      const recCategories = await db
+        .select({ category: recommendations.category })
+        .from(recommendations)
+        .where(isNotNull(recommendations.category))
 
       if (recCategories) {
         const uniqueCategories = [

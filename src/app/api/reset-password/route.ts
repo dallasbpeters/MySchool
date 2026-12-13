@@ -1,9 +1,10 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { APIError } from 'better-auth/api'
+import { auth } from '@/lib/auth/auth'
 
 export async function POST(request: NextRequest) {
   try {
-    const { password } = await request.json()
+    const { password, token } = await request.json()
 
     if (!password || password.length < 6) {
       return NextResponse.json(
@@ -12,36 +13,25 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch {
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
-    // Get the current user from the session
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
-
-    if (userError || !user) {
+    if (!token) {
       return NextResponse.json(
         { error: 'Invalid session. Please try the reset link again.' },
         { status: 401 },
       )
     }
 
-    // Update the user's password
-    const { error: updateError } = await supabase.auth.updateUser({
-      password: password,
-    })
-
-    if (updateError) {
-      return NextResponse.json({ error: updateError.message }, { status: 400 })
+    try {
+      await auth.api.resetPassword({
+        body: { newPassword: password, token },
+      })
+    } catch (error) {
+      if (error instanceof APIError) {
+        return NextResponse.json(
+          { error: error.message || 'Failed to update password' },
+          { status: 400 },
+        )
+      }
+      throw error
     }
 
     return NextResponse.json({ success: true })

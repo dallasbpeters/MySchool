@@ -1,5 +1,9 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { APIError } from 'better-auth/api'
+import { and, eq, gt, isNull, or } from 'drizzle-orm'
+import { auth } from '@/lib/auth/auth'
+import { db } from '@/lib/db'
+import { profiles, signup_codes, user } from '@/lib/db/schema'
 
 export async function POST(request: NextRequest) {
   try {
@@ -12,73 +16,116 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // Nobody can make themselves an admin at signup.
+    if (role !== 'parent' && role !== 'student') {
+      return NextResponse.json({ error: 'Invalid role' }, { status: 400 })
+    }
+
     // Use name if provided, otherwise derive from email
     const userName = name || email.split('@')[0]
-
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch {
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
 
     // If student, validate signup code first
     let parentId: string | null = null
     let childName = userName
+    let codeClaimed = false
+    const normalizedCode =
+      typeof signupCode === 'string' ? signupCode.trim().toUpperCase() : ''
+
+    // Better Auth hides that an email is taken. Check here, before a
+    // signup code is claimed, so the person gets a clear answer.
+    const [taken] = await db
+      .select({ id: user.id })
+      .from(user)
+      .where(eq(user.email, String(email).trim().toLowerCase()))
+      .limit(1)
+    if (taken) {
+      return NextResponse.json(
+        { error: 'An account with this email already exists' },
+        { status: 400 },
+      )
+    }
 
     if (role === 'student') {
-      if (!signupCode?.trim()) {
+      if (!normalizedCode) {
         return NextResponse.json(
           { error: 'Signup code is required for students' },
           { status: 400 },
         )
       }
 
-      // Validate signup code
-      const { data: codes, error: codeError } = await supabase
-        .from('signup_codes')
-        .select('parent_id, child_name, used, code')
-        .eq('code', signupCode.trim().toUpperCase())
-        .single()
+      // Claim the code in one statement. Two sign-ups at the same time
+      // cannot both get it: only one update finds `used = false`.
+      const [claimed] = await db
+        .update(signup_codes)
+        .set({ used: true })
+        .where(
+          and(
+            eq(signup_codes.code, normalizedCode),
+            eq(signup_codes.used, false),
+            or(
+              isNull(signup_codes.expires_at),
+              gt(signup_codes.expires_at, new Date()),
+            ),
+          ),
+        )
+        .returning({
+          parent_id: signup_codes.parent_id,
+          child_name: signup_codes.child_name,
+        })
 
-      if (codeError || !codes) {
+      if (!claimed) {
+        const [existing] = await db
+          .select({ used: signup_codes.used })
+          .from(signup_codes)
+          .where(eq(signup_codes.code, normalizedCode))
+          .limit(1)
         return NextResponse.json(
-          { error: 'Invalid signup code' },
+          {
+            error: existing?.used
+              ? 'This signup code has already been used'
+              : 'Invalid signup code',
+          },
           { status: 400 },
         )
       }
 
-      if (codes.used) {
+      parentId = claimed.parent_id
+      childName = claimed.child_name
+      codeClaimed = true
+    }
+
+    // Gives the code back when the sign-up fails after the claim.
+    const releaseCode = async () => {
+      if (!codeClaimed) return
+      await db
+        .update(signup_codes)
+        .set({ used: false })
+        .where(eq(signup_codes.code, normalizedCode))
+        .catch((error) => console.error('Failed to release signup code:', error))
+    }
+
+    // Create the user. They are signed in after they confirm their email.
+    let createdUser
+    try {
+      const result = await auth.api.signUpEmail({
+        // The link in the confirmation email ends on this page.
+        body: { email, password, name: childName, callbackURL: '/auth/callback' },
+        headers: request.headers,
+      })
+      createdUser = result.user
+    } catch (error) {
+      await releaseCode()
+      if (error instanceof APIError) {
         return NextResponse.json(
-          { error: 'This signup code has already been used' },
+          { error: error.message || 'Signup failed' },
           { status: 400 },
         )
       }
-
-      parentId = codes.parent_id
-      childName = codes.child_name // Use name from signup code
+      throw error
     }
 
-    // Sign up the user
-    const { data, error } = await supabase.auth.signUp({
-      email,
-      password,
-      options: {
-        data: {
-          name: childName,
-          role: role,
-        },
-      },
-    })
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 })
-    }
-
-    if (!data.user) {
+    if (!createdUser) {
+      await releaseCode()
       return NextResponse.json(
         { error: 'User creation failed' },
         { status: 500 },
@@ -87,58 +134,53 @@ export async function POST(request: NextRequest) {
 
     // Create profile in database
     try {
-      const profileData: {
-        id: string
-        email: string
-        name: string
-        role: string
-        parent_id?: string
-      } = {
-        id: data.user.id,
-        email: email,
-        name: childName,
-        role: role,
+      const profileData = {
+        id: createdUser.id,
+        // The same lower-case email that Better Auth stored.
+        email: createdUser.email,
+        name: childName as string,
+        role: role as string,
+        parent_id: role === 'student' ? parentId : null,
       }
 
-      if (role === 'student' && parentId) {
-        profileData.parent_id = parentId
-      }
+      await db
+        .insert(profiles)
+        .values(profileData)
+        .onConflictDoUpdate({
+          target: profiles.id,
+          set: {
+            email: profileData.email,
+            name: profileData.name,
+            role: profileData.role,
+            parent_id: profileData.parent_id,
+          },
+        })
+    } catch (profileError) {
+      console.error('Profile creation failed:', profileError)
+      // A user with no profile cannot use the app and blocks the email.
+      // Remove the user (sessions and logins go with it) and free the code.
+      await db
+        .delete(user)
+        .where(eq(user.id, createdUser.id))
+        .catch((error) => console.error('Failed to remove user:', error))
+      await releaseCode()
+      return NextResponse.json(
+        { error: 'Profile creation failed' },
+        { status: 500 },
+      )
+    }
 
-      const { error: profileError } = await supabase
-        .from('profiles')
-        .upsert(profileData, { onConflict: 'id' })
-        .select()
-        .single()
-
-      if (profileError) {
-        return NextResponse.json(
-          { error: `Profile creation failed: ${profileError.message}` },
-          { status: 500 },
-        )
-      }
-
-      // If student, mark signup code as used
-      if (role === 'student' && signupCode) {
-        const { error: updateError } = await supabase
-          .from('signup_codes')
-          .update({
-            used: true,
-            used_by: data.user.id,
-          })
-          .eq('code', signupCode.trim().toUpperCase())
-
-        if (updateError) {
-          // Handle error silently
-        }
-      }
-    } catch {
-      // Handle error silently
+    if (codeClaimed) {
+      await db
+        .update(signup_codes)
+        .set({ used_by: createdUser.id })
+        .where(eq(signup_codes.code, normalizedCode))
+        .catch((error) => console.error('Failed to set used_by:', error))
     }
 
     return NextResponse.json({
       success: true,
-      user: data.user,
-      session: data.session,
+      user: createdUser,
     })
   } catch (error: unknown) {
     console.error('API error:', error)

@@ -1,6 +1,10 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { and, desc, eq } from 'drizzle-orm'
 import { validateAuth } from '@/lib/auth/session-middleware'
+import { canAccessStudent, getAuthUserWithProfile, getAuthUser } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import { assignment_notes } from '@/lib/db/schema'
+import { publicError } from '@/lib/api-error'
 
 export async function GET(request: NextRequest) {
   try {
@@ -20,52 +24,49 @@ export async function GET(request: NextRequest) {
 
     // If studentId is provided, verify the user has access to view that student's notes
     if (studentId && studentId !== user.id) {
-      if (user.role === 'parent') {
-        // Verify this child belongs to the parent - check if parent_id matches
-        if (user.parent_id !== user.id) {
-          const supabase = await createClient()
-          // Verify this child belongs to the parent
-          const { data: child } = await supabase
-            .from('profiles')
-            .select('parent_id')
-            .eq('id', studentId)
-            .single()
-
-          if (!child || child.parent_id !== user.id) {
-            return NextResponse.json({ notes: [], error: 'Access denied' })
-          }
-        }
-      } else if (user.role !== 'admin') {
-        // Only admins and parents can view other students' notes
+      // Only admins and parents (for their own children) can view other students' notes
+      const allowed = await canAccessStudent(
+        { id: user.id, role: user.role },
+        studentId,
+      )
+      if (!allowed) {
         return NextResponse.json({ notes: [], error: 'Access denied' })
       }
     }
 
-    const supabase = await createClient()
-
-    let query = supabase
-      .from('assignment_notes')
-      .select(
-        'id, title, content, category, created_at, updated_at, assignment_id, student_id',
-      )
-      .eq('student_id', targetStudentId)
-      .order('created_at', { ascending: false })
-
-    // Filter by category if provided
-    if (category) {
-      query = query.eq('category', category)
-    }
-
-    const { data: notes, error: notesError } = await query
-
-    if (notesError) {
-      return NextResponse.json({ notes: [], error: notesError.message })
+    let notes
+    try {
+      notes = await db
+        .select({
+          id: assignment_notes.id,
+          title: assignment_notes.title,
+          content: assignment_notes.content,
+          category: assignment_notes.category,
+          created_at: assignment_notes.created_at,
+          updated_at: assignment_notes.updated_at,
+          assignment_id: assignment_notes.assignment_id,
+          student_id: assignment_notes.student_id,
+        })
+        .from(assignment_notes)
+        .where(
+          and(
+            eq(assignment_notes.student_id, targetStudentId),
+            // Filter by category if provided
+            category ? eq(assignment_notes.category, category) : undefined,
+          ),
+        )
+        .orderBy(desc(assignment_notes.created_at))
+    } catch (notesError) {
+      return NextResponse.json({
+        notes: [],
+        error: publicError('Request failed', notesError),
+      })
     }
 
     // Handle JSONB content format - extract HTML for compatibility
-    const processedNotes = (notes || []).map((note) => ({
+    const processedNotes = notes.map((note) => ({
       ...note,
-      content: note.content?.html || note.content || null,
+      content: note.content || null,
     }))
 
     return NextResponse.json({ notes: processedNotes })
@@ -94,15 +95,10 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const supabase = await createClient()
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const { user, profile } = await getAuthUserWithProfile()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json(
         { error: 'You must be logged in to create notes' },
         { status: 401 },
@@ -114,24 +110,37 @@ export async function POST(request: NextRequest) {
     // Otherwise use the current user's ID
     const targetStudentId = studentId || user.id
 
-    // Create the note - handle content as JSONB
+    // A note for another student is allowed only for that student's parent or an admin
+    if (
+      targetStudentId !== user.id &&
+      !(await canAccessStudent(
+        { id: user.id, role: profile?.role ?? null },
+        targetStudentId,
+      ))
+    ) {
+      return NextResponse.json({ error: 'Access denied' }, { status: 403 })
+    }
+
+    // Create the note - content column is text, the object is stored as JSON text
     const noteDataToInsert = {
       student_id: targetStudentId,
       category: category.trim(),
       title: title.trim(),
-      content: content ? { html: content, type: 'tiptap' } : null,
+      content: content
+        ? JSON.stringify({ html: content, type: 'tiptap' })
+        : null,
       assignment_id: assignment_id || null,
     }
 
-    const { data: noteData, error: noteError } = await supabase
-      .from('assignment_notes')
-      .insert(noteDataToInsert)
-      .select()
-      .single()
-
-    if (noteError) {
+    let noteData
+    try {
+      ;[noteData] = await db
+        .insert(assignment_notes)
+        .values(noteDataToInsert)
+        .returning()
+    } catch (noteError) {
       return NextResponse.json(
-        { error: `Failed to create note: ${noteError.message}` },
+        { error: publicError('Failed to create note', noteError) },
         { status: 500 },
       )
     }
@@ -186,15 +195,10 @@ export async function PUT(request: NextRequest) {
       )
     }
 
-    const supabase = await createClient()
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json(
         { error: 'You must be logged in to update notes' },
         { status: 401 },
@@ -202,20 +206,24 @@ export async function PUT(request: NextRequest) {
     }
 
     // Update the note
-    const { data: noteData, error: noteError } = await supabase
-      .from('assignment_notes')
-      .update({
-        title: title.trim(),
-        content: content,
-      })
-      .eq('id', noteId)
-      .eq('student_id', user.id) // Ensure user can only update their own notes
-      .select()
-      .single()
-
-    if (noteError) {
+    let noteData
+    try {
+      ;[noteData] = await db
+        .update(assignment_notes)
+        .set({
+          title: title.trim(),
+          content: content,
+        })
+        .where(
+          and(
+            eq(assignment_notes.id, noteId),
+            eq(assignment_notes.student_id, user.id), // Ensure user can only update their own notes
+          ),
+        )
+        .returning()
+    } catch (noteError) {
       return NextResponse.json(
-        { error: `Failed to update note: ${noteError.message}` },
+        { error: publicError('Failed to update note', noteError) },
         { status: 500 },
       )
     }
@@ -253,15 +261,10 @@ export async function DELETE(request: NextRequest) {
       )
     }
 
-    const supabase = await createClient()
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json(
         { error: 'You must be logged in to delete notes' },
         { status: 401 },
@@ -269,15 +272,16 @@ export async function DELETE(request: NextRequest) {
     }
 
     // Delete the note
-    const { error: deleteError } = await supabase
-      .from('assignment_notes')
-      .delete()
-      .eq('id', noteId)
-      .eq('student_id', user.id) // Ensure user can only delete their own notes
-
-    if (deleteError) {
+    try {
+      await db.delete(assignment_notes).where(
+        and(
+          eq(assignment_notes.id, noteId),
+          eq(assignment_notes.student_id, user.id), // Ensure user can only delete their own notes
+        ),
+      )
+    } catch (deleteError) {
       return NextResponse.json(
-        { error: `Failed to delete note: ${deleteError.message}` },
+        { error: publicError('Failed to delete note', deleteError) },
         { status: 500 },
       )
     }

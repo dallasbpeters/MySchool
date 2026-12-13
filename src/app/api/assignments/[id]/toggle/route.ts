@@ -3,8 +3,11 @@
  * POST /api/assignments/[id]/toggle
  */
 
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { and, eq } from 'drizzle-orm'
+import { getAuthUser, getProfile } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import { assignments, profiles, student_assignments } from '@/lib/db/schema'
 import { AssignmentToggleRequest, AssignmentToggleResponse } from '@/types/calendar-integration'
 
 export async function POST(
@@ -30,24 +33,10 @@ export async function POST(
       )
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 }
-      )
-    }
-
     // Get the current user
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser()
+    const user = await getAuthUser()
 
-    if (userError || !user) {
+    if (!user) {
       return NextResponse.json(
         { error: 'Authentication required' },
         { status: 401 }
@@ -55,11 +44,7 @@ export async function POST(
     }
 
     // Get user profile to determine role
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('role, parent_id')
-      .eq('id', user.id)
-      .single()
+    const profile = await getProfile(user.id)
 
     if (!profile) {
       return NextResponse.json(
@@ -94,11 +79,11 @@ export async function POST(
       }
     } else if (profile.role === 'parent') {
       // Parents can only toggle assignments for their children
-      const { data: childProfile } = await supabase
-        .from('profiles')
-        .select('parent_id')
-        .eq('id', targetStudentId)
-        .single()
+      const [childProfile] = await db
+        .select({ parent_id: profiles.parent_id })
+        .from(profiles)
+        .where(eq(profiles.id, targetStudentId))
+        .limit(1)
 
       if (!childProfile || childProfile.parent_id !== user.id) {
         return NextResponse.json(
@@ -106,29 +91,41 @@ export async function POST(
           { status: 403 }
         )
       }
+    } else if (profile.role !== 'admin') {
+      // Unknown role. Row-level security used to hide every row from it.
+      return NextResponse.json(
+        { error: 'Assignment not found or student is not assigned to this assignment' },
+        { status: 403 }
+      )
     }
     // Admins can toggle assignments for any student (no additional check needed)
 
-    // Verify the assignment exists and the target student is assigned to it
-    const { data: _studentAssignment, error: checkError } = await supabase
-      .from('student_assignments')
-      .select('*')
-      .eq('assignment_id', assignmentId)
-      .eq('student_id', targetStudentId)
-      .single()
-
-    if (checkError) {
-      if (checkError.code === 'PGRST116') {
-        return NextResponse.json(
-          { error: 'Assignment not found or student is not assigned to this assignment' },
-          { status: 403 }
+    // Verify the assignment exists and the target student is assigned to it.
+    // The old `.single()` call rejected both zero rows and more than one row.
+    let studentAssignmentRows
+    try {
+      studentAssignmentRows = await db
+        .select({ id: student_assignments.id })
+        .from(student_assignments)
+        .where(
+          and(
+            eq(student_assignments.assignment_id, assignmentId),
+            eq(student_assignments.student_id, targetStudentId)
+          )
         )
-      }
-
+        .limit(2)
+    } catch (checkError) {
       console.error('Error checking assignment:', checkError)
       return NextResponse.json(
         { error: 'Failed to verify assignment access' },
         { status: 500 }
+      )
+    }
+
+    if (studentAssignmentRows.length !== 1) {
+      return NextResponse.json(
+        { error: 'Assignment not found or student is not assigned to this assignment' },
+        { status: 403 }
       )
     }
 
@@ -137,28 +134,27 @@ export async function POST(
       console.log('TOGGLE API - Processing recurring assignment with instanceDate:', body.instanceDate)
 
       // Get the assignment to check if it's recurring
-      const { data: assignment, error: assignmentError } = await supabase
-        .from('assignments')
-        .select('is_recurring')
-        .eq('id', assignmentId)
-        .single()
+      const [assignment] = await db
+        .select({ is_recurring: assignments.is_recurring })
+        .from(assignments)
+        .where(eq(assignments.id, assignmentId))
+        .limit(1)
 
       console.log('TOGGLE API - Assignment query result:', {
         assignmentId,
         assignment,
-        assignmentError,
         is_recurring: assignment?.is_recurring
       })
 
-      if (assignmentError) {
-        console.error('TOGGLE API - Error fetching assignment:', assignmentError)
+      if (!assignment) {
+        console.error('TOGGLE API - Assignment not found:', assignmentId)
         return NextResponse.json(
           { error: 'Assignment not found' },
           { status: 404 }
         )
       }
 
-      if (assignment?.is_recurring) {
+      if (assignment.is_recurring) {
         console.log('TOGGLE API - Confirmed recurring assignment, treating as regular assignment for now')
         // Note: instance_completions column doesn't exist in current schema
         // For now, treat recurring assignments the same as regular assignments
@@ -169,26 +165,19 @@ export async function POST(
     }
 
     // For non-recurring assignments, update student_assignments table
-    const updateData: {
-      completed: boolean
-      completed_at?: string | null
-    } = {
-      completed: body.completed
-    }
+    const completedAt = body.completed ? new Date() : null
 
-    if (body.completed) {
-      updateData.completed_at = new Date().toISOString()
-    } else {
-      updateData.completed_at = null
-    }
-
-    const { error: updateError } = await supabase
-      .from('student_assignments')
-      .update(updateData)
-      .eq('assignment_id', assignmentId)
-      .eq('student_id', targetStudentId)
-
-    if (updateError) {
+    try {
+      await db
+        .update(student_assignments)
+        .set({ completed: body.completed, completed_at: completedAt })
+        .where(
+          and(
+            eq(student_assignments.assignment_id, assignmentId),
+            eq(student_assignments.student_id, targetStudentId)
+          )
+        )
+    } catch (updateError) {
       console.error('Error updating assignment completion:', updateError)
       return NextResponse.json(
         { error: 'Failed to update assignment completion' },
@@ -200,7 +189,7 @@ export async function POST(
       success: true,
       assignmentId,
       completed: body.completed,
-      completedAt: body.completed ? updateData.completed_at : undefined
+      completedAt: completedAt ? completedAt.toISOString() : undefined
     }
 
     return NextResponse.json(response)

@@ -1,35 +1,32 @@
 import { NextResponse } from 'next/server'
+import { sql } from 'drizzle-orm'
+import { getAuthUserWithProfile } from '@/lib/auth/server'
+import { db } from '@/lib/db'
+import { profiles } from '@/lib/db/schema'
 
+// Database connectivity check. The path is kept from the Supabase days.
 export async function GET() {
   try {
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-    const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+    const { user, profile } = await getAuthUserWithProfile()
 
-    if (!supabaseUrl || !supabaseKey) {
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    }
+
+    if (profile?.role !== 'admin') {
       return NextResponse.json(
-        {
-          error: 'Missing environment variables',
-          url: !!supabaseUrl,
-          key: !!supabaseKey,
-        },
-        { status: 500 },
+        { error: 'Admin access required' },
+        { status: 403 },
       )
     }
 
-    // Test direct API connection
-    const response = await fetch(`${supabaseUrl}/rest/v1/`, {
-      method: 'GET',
-      headers: {
-        apikey: supabaseKey,
-        Authorization: `Bearer ${supabaseKey}`,
-      },
-    })
+    await db.execute(sql`select 1`)
+    const profilesCount = await db.$count(profiles)
 
     return NextResponse.json({
       status: 'success',
-      supabaseReachable: response.ok,
-      statusCode: response.status,
-      url: supabaseUrl,
+      databaseReachable: true,
+      profilesCount,
       timestamp: new Date().toISOString(),
     })
   } catch (error: unknown) {

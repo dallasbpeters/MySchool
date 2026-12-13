@@ -1,12 +1,15 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextRequest, NextResponse } from 'next/server'
+import { and, asc, eq } from 'drizzle-orm'
 import { validateAuth } from '@/lib/auth/session-middleware'
+import { db } from '@/lib/db'
+import { profiles } from '@/lib/db/schema'
+import { publicError } from '@/lib/api-error'
 
 export async function GET(request: NextRequest) {
   try {
     // Use session-based authentication
     const { user, error: authError } = await validateAuth(request)
-    
+
     if (authError || !user) {
       return NextResponse.json({ children: [], error: 'Authentication failed' })
     }
@@ -19,34 +22,32 @@ export async function GET(request: NextRequest) {
       })
     }
 
-    let supabase
-    try {
-      supabase = await createClient()
-    } catch (clientError) {
-      console.error('Failed to create Supabase client:', clientError)
-      return NextResponse.json(
-        { error: 'Service temporarily unavailable' },
-        { status: 503 },
-      )
-    }
-
     // Get children profiles
-    let query = supabase
-      .from('profiles')
-      .select('id, name, email, created_at, role, parent_id')
-      .eq('role', 'student')
-      .order('created_at', { ascending: true })
-
     // For parents, only show their children. For admins, show all children.
-    if (user.role === 'parent') {
-      query = query.eq('parent_id', user.id)
-    }
-    // For admins, no additional filter - show all students
+    const filter =
+      user.role === 'parent'
+        ? and(eq(profiles.role, 'student'), eq(profiles.parent_id, user.id))
+        : eq(profiles.role, 'student')
 
-    const { data: children, error: childrenError } = await query
-
-    if (childrenError) {
-      return NextResponse.json({ children: [], error: childrenError.message })
+    let children
+    try {
+      children = await db
+        .select({
+          id: profiles.id,
+          name: profiles.name,
+          email: profiles.email,
+          created_at: profiles.created_at,
+          role: profiles.role,
+          parent_id: profiles.parent_id,
+        })
+        .from(profiles)
+        .where(filter)
+        .orderBy(asc(profiles.created_at))
+    } catch (childrenError) {
+      return NextResponse.json({
+        children: [],
+        error: publicError('Failed to load children', childrenError),
+      })
     }
 
     return NextResponse.json({

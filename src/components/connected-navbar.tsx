@@ -1,12 +1,11 @@
 'use client'
 
 import { useRouter, usePathname } from 'next/navigation'
-import { createClient } from '@/lib/supabase/client'
 import { Navbar05 } from '@/components/ui/shadcn-io/navbar-05'
 import type { Navbar05NavItem } from '@/components/ui/shadcn-io/navbar-05'
 import { useToast } from '@/hooks/use-toast'
 import { useEffect, useState } from 'react'
-import type { User } from '@supabase/supabase-js'
+import type { User } from '@/hooks/use-user'
 
 interface Notification {
   id: string
@@ -75,6 +74,15 @@ export function ConnectedNavbar() {
           await fetchNotifications()
         } else {
           setUser(null)
+          // The middleware only checks that a login cookie exists. A cookie
+          // that is no longer valid lands here: clear it and go to login.
+          const onPublicPage = ['/login', '/auth'].some((path) =>
+            window.location.pathname.startsWith(path),
+          )
+          if (!onPublicPage) {
+            await fetch('/api/logout', { method: 'POST' }).catch(() => {})
+            window.location.href = '/login'
+          }
         }
       } catch (error) {
         console.error('Auth check failed:', error)
@@ -85,39 +93,6 @@ export function ConnectedNavbar() {
     }
 
     checkAuth()
-  }, [])
-
-  useEffect(() => {
-    // Listen for auth changes
-    const supabase = createClient()
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_, session) => {
-      if (session?.user) {
-        setUser(session.user)
-        setUserName(
-          session.user.user_metadata?.full_name ||
-          session.user.email?.split('@')[0] ||
-          'User',
-        )
-        // Force admin role for Dallas, otherwise use metadata role
-        if (session.user.email === 'dallaspeters@gmail.com') {
-          setUserRole('admin')
-        } else {
-          const metadataRole = session.user.user_metadata?.role
-          if (metadataRole) {
-            setUserRole(metadataRole)
-          }
-        }
-      } else {
-        setUser(null)
-        setUserRole('parent')
-        setUserName('')
-      }
-      setIsLoading(false)
-    })
-
-    return () => subscription.unsubscribe()
   }, [])
 
   // Set up periodic notification refresh when user is available
@@ -223,14 +198,14 @@ export function ConnectedNavbar() {
       case 'contact':
         toast({
           title: 'Contact Support',
-          description: 'Email us at support@myschool.app for assistance.',
+          description: 'Email us at admin@myschooltoday.com for assistance.',
         })
         break
       case 'feedback':
         toast({
           title: 'Send Feedback',
           description:
-            "We'd love to hear from you! Email feedback@myschool.app",
+            "We'd love to hear from you! Email admin@myschooltoday.com",
         })
         break
     }
@@ -279,42 +254,21 @@ export function ConnectedNavbar() {
         router.push('/profile')
         break
       case 'logout':
-        // Immediately redirect to login page
-        window.location.href = '/login?logout=true'
+        // Clear local state
+        setUser(null)
+        setUserRole('parent')
+        setUserName('')
 
-        // Clean up in the background (this will run but page will already be navigating)
-        setTimeout(() => {
-          // Clear local state
-          setUser(null)
-          setUserRole('parent')
-          setUserName('')
-
-          // Try to sign out from Supabase (fire and forget)
-          const supabase = createClient()
-          supabase.auth.signOut().catch(() => {
-            // Ignore errors - we're already redirecting
-          })
-
-          // Clear all Supabase cookies
-          document.cookie.split(';').forEach((c: string) => {
-            if (c.includes('supabase')) {
-              document.cookie = c
-                .replace(/^ +/, '')
-                .replace(
-                  /=.*/,
-                  '=;expires=' + new Date().toUTCString() + ';path=/',
-                )
-            }
-          })
-
-          // Clear localStorage
-          for (let i = localStorage.length - 1; i >= 0; i--) {
-            const key: string | null = localStorage.key(i)
-            if (key && key.includes('supabase')) {
-              localStorage.removeItem(key)
-            }
-          }
-        }, 0)
+        // Sign out on the server first (this clears the login cookie).
+        // Go to login only when it worked, so a failed logout is not hidden.
+        try {
+          const response = await fetch('/api/logout', { method: 'POST' })
+          if (!response.ok) throw new Error('Logout failed')
+          window.location.href = '/login?logout=true'
+        } catch {
+          // Show the navbar again: the user is still signed in.
+          window.location.reload()
+        }
         break
     }
   }
